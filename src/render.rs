@@ -10,15 +10,15 @@ use crate::geometry::{self, NotchSize, PLINTH_H};
 use windows::core::{w, Interface, PCWSTR, Result};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -29,7 +29,8 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection1, IDWriteTextFormat,
+    DWriteCreateFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection1,
+    IDWriteInMemoryFontFileLoader, IDWriteTextFormat,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FACTORY_TYPE_SHARED, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
@@ -39,7 +40,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
-    ID2D1Layer, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1Layer, ID2D1SolidColorBrush,
 };
 
 const FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces.ttf");
@@ -133,9 +134,9 @@ fn draw_text(
     }
 }
 
-fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1PathGeometry> {
-    let geometry = unsafe { factory.CreatePathGeometry() }?;
-    let sink: ID2D1GeometrySink = unsafe { geometry.Open() }?;
+fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1Geometry> {
+    let geometry1 = unsafe { factory.CreatePathGeometry() }?;
+    let sink: ID2D1GeometrySink = unsafe { geometry1.Open() }?;
     let points = geometry::outline(size);
     if let Some(first) = points.first() {
         unsafe {
@@ -147,6 +148,7 @@ fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1PathGeom
             sink.Close()?;
         }
     }
+    let geometry: ID2D1Geometry = geometry1.cast()?;
     Ok(geometry)
 }
 
@@ -228,7 +230,7 @@ pub struct Renderer {
     #[allow(dead_code)]
     collection: IDWriteFontCollection1,
     factory: ID2D1Factory1,
-    path: ID2D1PathGeometry,
+    path: ID2D1Geometry,
     surface: IDCompositionSurface,
     size: NotchSize,
     dpi: f32,
@@ -400,11 +402,11 @@ impl Renderer {
             ctx.SetDpi(self.dpi, self.dpi);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let transparent = c_transparent();
-            ctx.Clear(Some(&transparent as *const D2D1_COLOR_F))?;
+            ctx.Clear(Some(&transparent as *const D2D1_COLOR_F));
 
             let brush = ctx.CreateSolidColorBrush(&c_shell(), None)?;
             // Filled silhouette (opaque warm black).
-            ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>)?;
+            ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
             // Plinth and brass line are clipped to the silhouette with a layer
             // mask sharing the same path as fill/region/hit-test.
@@ -417,7 +419,7 @@ impl Renderer {
                 opacityBrush: ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
             };
-            ctx.PushLayer(&params, None::<&ID2D1Layer>)?;
+            ctx.PushLayer(&params, None::<&ID2D1Layer>);
 
             let h = self.size.height;
             let e = self.size.ear;
@@ -425,10 +427,10 @@ impl Renderer {
 
             // Deep plinth band at the bottom 6 DIP.
             set_color(&brush, &c_shell_deep());
-            ctx.FillRectangle(&rect(0.0, h - PLINTH_H, self.size.outer_w(), h), &brush)?;
+            ctx.FillRectangle(&rect(0.0, h - PLINTH_H, self.size.outer_w(), h), &brush);
             // 1px brass line on top of the plinth, inset 8 from body edges.
             set_color(&brush, &c_brass());
-            ctx.FillRectangle(&rect(e + 8.0, h - PLINTH_H, e + body_w - 8.0, h - PLINTH_H + 1.0), &brush)?;
+            ctx.FillRectangle(&rect(e + 8.0, h - PLINTH_H, e + body_w - 8.0, h - PLINTH_H + 1.0), &brush);
 
             match scene {
                 Scene::Mini(mini) => {
@@ -446,16 +448,16 @@ impl Renderer {
                                         h - 2.0,
                                     ),
                                     &brush,
-                                )?;
+                                );
                             }
                         }
                     }
-                    ctx.PopLayer()?;
+                    ctx.PopLayer();
                     release_layer(&mut params);
                     self.draw_mini(&ctx, &brush, mini)?;
                 }
                 Scene::Panel(panel) => {
-                    ctx.PopLayer()?;
+                    ctx.PopLayer();
                     release_layer(&mut params);
                     self.draw_panel(&ctx, &brush, panel)?;
                 }
@@ -526,7 +528,7 @@ impl Renderer {
                 let base_h = if *hover { 15.0 } else { 14.0 };
                 let eye_h = lerp(2.0, base_h, 1.0 - closed.clamp(0.0, 1.0));
                 let eye_w = base_w;
-                let radius = (eye_w / 2.0).min(eye_h / 2.0);
+                let radius: f32 = (eye_w / 2.0).min(eye_h / 2.0);
 
                 for side in [-1.0_f32, 1.0] {
                     let ex = cx + side * 11.0;
@@ -584,7 +586,7 @@ impl Renderer {
             rect(x0, 12.0, x0 + 240.0, 44.0),
         );
         set_color(brush, &c_accent());
-        ctx.FillRectangle(&rect(x0, 40.0, x0 + 24.0, 42.0), brush)?;
+        ctx.FillRectangle(&rect(x0, 40.0, x0 + 24.0, 42.0), brush);
         set_color(brush, &c_ink2());
         draw_text(
             ctx,
@@ -622,7 +624,7 @@ impl Renderer {
 
         // Divider above the tab rail.
         set_color(brush, &c_line());
-        ctx.FillRectangle(&rect(x0, 152.0, x1, 153.0), brush)?;
+        ctx.FillRectangle(&rect(x0, 152.0, x1, 153.0), brush);
 
         // Rail: two 24px arrow zones + eight 50px tabs = 448px content width.
         let rail_y = 156.0;
@@ -658,7 +660,7 @@ impl Renderer {
             if active {
                 let cx = tx + tab_w / 2.0;
                 set_color(brush, &c_accent());
-                ctx.FillRectangle(&rect(cx - 12.0, rail_y + 29.0, cx + 12.0, rail_y + 31.0), brush)?;
+                ctx.FillRectangle(&rect(cx - 12.0, rail_y + 29.0, cx + 12.0, rail_y + 31.0), brush);
             }
         }
         Ok(())
