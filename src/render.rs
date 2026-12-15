@@ -337,6 +337,37 @@ impl Renderer {
                 dwrite.CreateFontCollectionFromFontSet(&font_set)
             );
 
+            // Verify the custom collection actually exposes both bundled
+            // families before asking DirectWrite to build a text format.
+            let family_count = collection.GetFontFamilyCount();
+            if family_count != 2 {
+                return Err(format!(
+                    "Font collection diagnostics: GetFontFamilyCount() = {family_count}, expected 2"
+                ));
+            }
+            let mut index = 0u32;
+            let mut exists = windows::Win32::Foundation::BOOL(0);
+            step!(
+                "FindFamilyName(Fraunces)",
+                collection.FindFamilyName(w!("Fraunces"), &mut index, &mut exists)
+            );
+            if !exists.as_bool() {
+                return Err(String::from(
+                    "Font collection diagnostics: family 'Fraunces' not found",
+                ));
+            }
+            let mut index = 0u32;
+            let mut exists = windows::Win32::Foundation::BOOL(0);
+            step!(
+                "FindFamilyName(Hanken Grotesk)",
+                collection.FindFamilyName(w!("Hanken Grotesk"), &mut index, &mut exists)
+            );
+            if !exists.as_bool() {
+                return Err(String::from(
+                    "Font collection diagnostics: family 'Hanken Grotesk' not found",
+                ));
+            }
+
             let fmt_clock = step!(
                 "CreateTextFormat(Fraunces 16)",
                 make_format(
