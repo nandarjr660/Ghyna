@@ -626,6 +626,14 @@ impl Renderer {
             let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
                 windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
             })?;
+            // M1 diagnostic: opaque marker across the whole target. Remove
+            // after confirming DirectComposition presents this surface.
+            set_color(&brush, &rgba(255, 0, 0, 1.0));
+            ctx.FillRectangle(
+                &rect(0.0, 0.0, self.size.outer_w(), self.size.height),
+                &brush,
+            );
+            set_color(&brush, &c_shell());
             // Filled silhouette (opaque warm black).
             ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
