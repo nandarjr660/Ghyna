@@ -612,30 +612,9 @@ impl Renderer {
                 .map_err(|e| {
                     windows::core::Error::new(e.code(), format!("CreateBitmapFromDxgiSurface: {e}"))
                 })?;
-            static OFFSET_REPORTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !OFFSET_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let pixels = bitmap.GetPixelSize();
-                let _ = std::fs::write(
-                    std::env::temp_dir().join("GhynaRust-surface-probe.txt"),
-                    format!(
-                        "offset=({}, {}), bitmap={}x{}, dpi={}, logical={}x{}\n",
-                        offset.x,
-                        offset.y,
-                        pixels.width,
-                        pixels.height,
-                        self.dpi,
-                        self.size.outer_w(),
-                        self.size.height
-                    ),
-                );
-            }
             ctx.SetTarget(&bitmap);
             ctx.SetDpi(self.dpi, self.dpi);
-            ctx.SetTransform(&Matrix3x2::translation(
-                -offset.x as f32 * 96.0 / self.dpi,
-                -offset.y as f32 * 96.0 / self.dpi,
-            ));
+            ctx.SetTransform(&Matrix3x2::identity());
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             let transparent = c_transparent();
@@ -644,14 +623,6 @@ impl Renderer {
             let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
                 windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
             })?;
-            // M1 diagnostic: opaque marker across the whole target. Remove
-            // after confirming DirectComposition presents this surface.
-            set_color(&brush, &rgba(255, 0, 0, 1.0));
-            ctx.FillRectangle(
-                &rect(0.0, 0.0, self.size.outer_w(), self.size.height),
-                &brush,
-            );
-            set_color(&brush, &c_shell());
             // Filled silhouette (opaque warm black).
             ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
