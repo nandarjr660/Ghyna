@@ -7,18 +7,21 @@
 use std::mem::ManuallyDrop;
 
 use crate::geometry::{self, NotchSize, PLINTH_H};
-use windows::core::{w, Interface, PCWSTR, Result};
+use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
+    ID2D1Layer, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -29,19 +32,17 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection1,
-    IDWriteInMemoryFontFileLoader, IDWriteTextFormat,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FACTORY_TYPE_SHARED, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory6, IDWriteFontCollection2, IDWriteInMemoryFontFileLoader,
+    IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
-    ID2D1Layer, ID2D1SolidColorBrush,
-};
 
 const FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces.ttf");
 const HANKEN: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
@@ -154,8 +155,8 @@ fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1Geometry
 
 #[allow(clippy::too_many_arguments)]
 fn make_format(
-    factory: &IDWriteFactory5,
-    collection: &IDWriteFontCollection1,
+    factory: &IDWriteFactory6,
+    collection: &IDWriteFontCollection2,
     family: PCWSTR,
     weight: i32,
     style: DWRITE_FONT_STYLE,
@@ -191,7 +192,11 @@ pub struct MiniScene {
 
 pub enum MiniKind {
     Clock,
-    Eyes { gaze: (f32, f32), closed: f32, hover: bool },
+    Eyes {
+        gaze: (f32, f32),
+        closed: f32,
+        hover: bool,
+    },
 }
 
 pub struct PanelScene {
@@ -224,11 +229,11 @@ pub struct Renderer {
     dxgi: IDXGIDevice,
     #[allow(dead_code)]
     d2d: ID2D1Device,
-    dwrite: IDWriteFactory5,
+    dwrite: IDWriteFactory6,
     #[allow(dead_code)]
     loader: IDWriteInMemoryFontFileLoader,
     #[allow(dead_code)]
-    collection: IDWriteFontCollection1,
+    collection: IDWriteFontCollection2,
     factory: ID2D1Factory1,
     path: ID2D1Geometry,
     surface: IDCompositionSurface,
@@ -259,8 +264,7 @@ impl Renderer {
     /// original HRESULT so the startup dialog can report it honestly.
     pub fn new(hwnd: HWND, size: NotchSize, dpi: f32) -> std::result::Result<Self, String> {
         unsafe {
-            let mut d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> =
-                None;
+            let mut d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> = None;
             step!(
                 "D3D11CreateDevice",
                 D3D11CreateDevice(
@@ -280,7 +284,10 @@ impl Renderer {
 
             let dcomp: IDCompositionDevice =
                 step!("DCompositionCreateDevice", DCompositionCreateDevice(&dxgi));
-            let target = step!("IDCompositionDevice::CreateTargetForHwnd", dcomp.CreateTargetForHwnd(hwnd, true));
+            let target = step!(
+                "IDCompositionDevice::CreateTargetForHwnd",
+                dcomp.CreateTargetForHwnd(hwnd, true)
+            );
             let visual = step!("IDCompositionDevice::CreateVisual", dcomp.CreateVisual());
             step!("IDCompositionTarget::SetRoot", target.SetRoot(&visual));
 
@@ -296,8 +303,10 @@ impl Renderer {
             );
 
             // DirectWrite with in-memory bundled fonts (design.md section 6.1).
-            let dwrite: IDWriteFactory5 =
-                step!("DWriteCreateFactory(IDWriteFactory5)", DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED));
+            let dwrite: IDWriteFactory6 = step!(
+                "DWriteCreateFactory(IDWriteFactory6)",
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            );
             let loader = step!(
                 "IDWriteFactory5::CreateInMemoryFontFileLoader",
                 dwrite.CreateInMemoryFontFileLoader()
@@ -329,20 +338,46 @@ impl Renderer {
                     None::<&windows::core::IUnknown>,
                 )
             );
-            step!("IDWriteFontSetBuilder1::AddFontFile(Fraunces)", builder.AddFontFile(&fraunces));
-            step!("IDWriteFontSetBuilder1::AddFontFile(Hanken Grotesk)", builder.AddFontFile(&hanken));
-            let font_set = step!("IDWriteFontSetBuilder::CreateFontSet", builder.CreateFontSet());
-            let collection: IDWriteFontCollection1 = step!(
-                "IDWriteFactory3::CreateFontCollectionFromFontSet",
-                dwrite.CreateFontCollectionFromFontSet(&font_set)
+            step!(
+                "IDWriteFontSetBuilder1::AddFontFile(Fraunces)",
+                builder.AddFontFile(&fraunces)
+            );
+            step!(
+                "IDWriteFontSetBuilder1::AddFontFile(Hanken Grotesk)",
+                builder.AddFontFile(&hanken)
+            );
+            let font_set = step!(
+                "IDWriteFontSetBuilder::CreateFontSet",
+                builder.CreateFontSet()
+            );
+            let collection: IDWriteFontCollection2 = step!(
+                "IDWriteFactory6::CreateFontCollectionFromFontSet(TYPOGRAPHIC)",
+                dwrite.CreateFontCollectionFromFontSet(
+                    &font_set,
+                    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC
+                )
             );
 
             // Verify the custom collection actually exposes both bundled
             // families before asking DirectWrite to build a text format.
             let family_count = collection.GetFontFamilyCount();
+            let family_names = (0..family_count)
+                .map(|i| {
+                    collection
+                        .GetFontFamily(i)
+                        .and_then(|family| family.GetFamilyNames())
+                        .and_then(|names| {
+                            let len = names.GetStringLength(0)? as usize;
+                            let mut buffer = vec![0u16; len + 1];
+                            names.GetString(0, &mut buffer)?;
+                            Ok(String::from_utf16_lossy(&buffer[..len]))
+                        })
+                        .unwrap_or_else(|error| format!("<family {i}: {error}>"))
+                })
+                .collect::<Vec<_>>();
             if family_count != 2 {
                 return Err(format!(
-                    "Font collection diagnostics: GetFontFamilyCount() = {family_count}, expected 2"
+                    "Font collection diagnostics: GetFontFamilyCount() = {family_count}, expected 2; names: {family_names:?}"
                 ));
             }
             let mut index = 0u32;
@@ -352,8 +387,8 @@ impl Renderer {
                 collection.FindFamilyName(w!("Fraunces"), &mut index, &mut exists)
             );
             if !exists.as_bool() {
-                return Err(String::from(
-                    "Font collection diagnostics: family 'Fraunces' not found",
+                return Err(format!(
+                    "Font collection diagnostics: family 'Fraunces' not found; names: {family_names:?}"
                 ));
             }
             let mut index = 0u32;
@@ -363,65 +398,113 @@ impl Renderer {
                 collection.FindFamilyName(w!("Hanken Grotesk"), &mut index, &mut exists)
             );
             if !exists.as_bool() {
-                return Err(String::from(
-                    "Font collection diagnostics: family 'Hanken Grotesk' not found",
+                return Err(format!(
+                    "Font collection diagnostics: family 'Hanken Grotesk' not found; names: {family_names:?}"
                 ));
             }
 
             let fmt_clock = step!(
                 "CreateTextFormat(Fraunces 16)",
                 make_format(
-                    &dwrite, &collection, w!("Fraunces"), 450, DWRITE_FONT_STYLE_NORMAL, 16.0,
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    &dwrite,
+                    &collection,
+                    w!("Fraunces"),
+                    450,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    16.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
             let fmt_battery = step!(
                 "CreateTextFormat(Hanken 11 left)",
                 make_format(
-                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    &dwrite,
+                    &collection,
+                    w!("Hanken Grotesk"),
+                    500,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
             let fmt_title = step!(
                 "CreateTextFormat(Fraunces 18)",
                 make_format(
-                    &dwrite, &collection, w!("Fraunces"), 480, DWRITE_FONT_STYLE_NORMAL, 18.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    &dwrite,
+                    &collection,
+                    w!("Fraunces"),
+                    480,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    18.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 )
             );
             let fmt_meta = step!(
                 "CreateTextFormat(Hanken 11 right)",
                 make_format(
-                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    &dwrite,
+                    &collection,
+                    w!("Hanken Grotesk"),
+                    500,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 )
             );
             let fmt_big_clock = step!(
                 "CreateTextFormat(Fraunces 36)",
                 make_format(
-                    &dwrite, &collection, w!("Fraunces"), 380, DWRITE_FONT_STYLE_NORMAL, 36.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    &dwrite,
+                    &collection,
+                    w!("Fraunces"),
+                    380,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    36.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 )
             );
             let fmt_date = step!(
                 "CreateTextFormat(Hanken 12.5)",
                 make_format(
-                    &dwrite, &collection, w!("Hanken Grotesk"), 450, DWRITE_FONT_STYLE_NORMAL, 12.5,
-                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    &dwrite,
+                    &collection,
+                    w!("Hanken Grotesk"),
+                    450,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    12.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
             let fmt_tab_active = step!(
                 "CreateTextFormat(Hanken 11 600)",
                 make_format(
-                    &dwrite, &collection, w!("Hanken Grotesk"), 600, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    &dwrite,
+                    &collection,
+                    w!("Hanken Grotesk"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
             let fmt_tab_idle = step!(
                 "CreateTextFormat(Hanken 11 500)",
                 make_format(
-                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    &dwrite,
+                    &collection,
+                    w!("Hanken Grotesk"),
+                    500,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
 
@@ -438,7 +521,10 @@ impl Renderer {
                     DXGI_ALPHA_MODE(DXGI_ALPHA_MODE_PREMULTIPLIED.0),
                 )
             );
-            step!("IDCompositionVisual::SetContent", visual.SetContent(&surface));
+            step!(
+                "IDCompositionVisual::SetContent",
+                visual.SetContent(&surface)
+            );
             step!("IDCompositionDevice::Commit", dcomp.Commit());
 
             Ok(Self {
@@ -528,7 +614,10 @@ impl Renderer {
             ctx.FillRectangle(&rect(0.0, h - PLINTH_H, self.size.outer_w(), h), &brush);
             // 1px brass line on top of the plinth, inset 8 from body edges.
             set_color(&brush, &c_brass());
-            ctx.FillRectangle(&rect(e + 8.0, h - PLINTH_H, e + body_w - 8.0, h - PLINTH_H + 1.0), &brush);
+            ctx.FillRectangle(
+                &rect(e + 8.0, h - PLINTH_H, e + body_w - 8.0, h - PLINTH_H + 1.0),
+                &brush,
+            );
 
             match scene {
                 Scene::Mini(mini) => {
@@ -618,7 +707,11 @@ impl Renderer {
                     }
                 }
             }
-            MiniKind::Eyes { gaze, closed, hover } => {
+            MiniKind::Eyes {
+                gaze,
+                closed,
+                hover,
+            } => {
                 let cx = w / 2.0;
                 let cy = content_h / 2.0;
                 // 10x14 parchment lozenges, 12 apart; hover widens by 1.
@@ -632,7 +725,12 @@ impl Renderer {
                     let ex = cx + side * 11.0;
                     set_color(brush, &c_ink());
                     let eye = D2D1_ROUNDED_RECT {
-                        rect: rect(ex - eye_w / 2.0, cy - eye_h / 2.0, ex + eye_w / 2.0, cy + eye_h / 2.0),
+                        rect: rect(
+                            ex - eye_w / 2.0,
+                            cy - eye_h / 2.0,
+                            ex + eye_w / 2.0,
+                            cy + eye_h / 2.0,
+                        ),
                         radiusX: radius,
                         radiusY: radius,
                     };
@@ -751,14 +849,27 @@ impl Renderer {
         for (i, label) in TAB_LABELS.iter().enumerate() {
             let tx = tabs_x + tab_w * i as f32;
             let active = i == panel.selected;
-            let fmt = if active { &self.fmt_tab_active } else { &self.fmt_tab_idle };
+            let fmt = if active {
+                &self.fmt_tab_active
+            } else {
+                &self.fmt_tab_idle
+            };
             let color = if active { c_ink() } else { c_ink3() };
             set_color(brush, &color);
-            draw_text(ctx, brush, label, fmt, rect(tx, rail_y, tx + tab_w, rail_y + 32.0));
+            draw_text(
+                ctx,
+                brush,
+                label,
+                fmt,
+                rect(tx, rail_y, tx + tab_w, rail_y + 32.0),
+            );
             if active {
                 let cx = tx + tab_w / 2.0;
                 set_color(brush, &c_accent());
-                ctx.FillRectangle(&rect(cx - 12.0, rail_y + 29.0, cx + 12.0, rail_y + 31.0), brush);
+                ctx.FillRectangle(
+                    &rect(cx - 12.0, rail_y + 29.0, cx + 12.0, rail_y + 31.0),
+                    brush,
+                );
             }
         }
         Ok(())
