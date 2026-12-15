@@ -589,13 +589,18 @@ impl Renderer {
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
         unsafe {
             let mut offset = POINT::default();
-            let ctx: ID2D1DeviceContext = self.surface.BeginDraw(None, &mut offset)?;
+            let ctx: ID2D1DeviceContext = self
+                .surface
+                .BeginDraw(None, &mut offset)
+                .map_err(|e| windows::core::Error::new(e.code(), format!("BeginDraw: {e}")))?;
             ctx.SetDpi(self.dpi, self.dpi);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let transparent = c_transparent();
             ctx.Clear(Some(&transparent as *const D2D1_COLOR_F));
 
-            let brush = ctx.CreateSolidColorBrush(&c_shell(), None)?;
+            let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
+                windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
+            })?;
             // Filled silhouette (opaque warm black).
             ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
@@ -657,8 +662,12 @@ impl Renderer {
                 }
             }
 
-            self.surface.EndDraw()?;
-            self.dcomp.Commit()?;
+            self.surface
+                .EndDraw()
+                .map_err(|e| windows::core::Error::new(e.code(), format!("EndDraw: {e}")))?;
+            self.dcomp
+                .Commit()
+                .map_err(|e| windows::core::Error::new(e.code(), format!("Commit: {e}")))?;
         }
         Ok(())
     }
