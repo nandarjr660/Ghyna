@@ -173,7 +173,7 @@ fn make_format(
             style,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            PCWSTR::null(),
+            w!("id-ID"),
         )
     }?;
     unsafe {
