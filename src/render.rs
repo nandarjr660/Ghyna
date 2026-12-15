@@ -15,14 +15,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1CreateDevice, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
+    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink,
     ID2D1Layer, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -138,7 +137,7 @@ fn draw_text(
     }
 }
 
-fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1Geometry> {
+fn build_path(factory: &ID2D1Factory, size: &NotchSize) -> Result<ID2D1Geometry> {
     let geometry1 = unsafe { factory.CreatePathGeometry() }?;
     let sink: ID2D1GeometrySink = unsafe { geometry1.Open() }?;
     let points = geometry::outline(size);
@@ -237,7 +236,7 @@ pub struct Renderer {
     loader: IDWriteInMemoryFontFileLoader,
     #[allow(dead_code)]
     collection: IDWriteFontCollection1,
-    factory: ID2D1Factory1,
+    factory: ID2D1Factory,
     path: ID2D1Geometry,
     surface: IDCompositionSurface,
     size: NotchSize,
@@ -300,10 +299,7 @@ impl Renderer {
                 "ID2D1Device::CreateDeviceContext (warm-up)",
                 d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
             );
-            let factory: ID2D1Factory1 = step!(
-                "D2D1CreateFactory",
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-            );
+            let factory: ID2D1Factory = step!("ID2D1Device::GetFactory", d2d.GetFactory());
 
             // DirectWrite with in-memory bundled fonts (design.md section 6.1).
             let dwrite: IDWriteFactory5 = step!(
