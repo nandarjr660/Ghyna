@@ -15,10 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use geometry::NotchSize;
 use render::{MiniKind, MiniScene, PanelScene, Renderer, Scene};
-use windows::core::{w, PCWSTR, Result};
-use windows::Win32::Foundation::{
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
-};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreatePolygonRgn, DeleteObject, SetWindowRgn, ValidateRect, HBRUSH, HGDIOBJ, WINDING,
 };
@@ -35,11 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CREATESTRUCTW, HCURSOR, HICON, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
-    SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, HTCLIENT, HTTRANSPARENT,
+    CREATESTRUCTW, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR,
+    MB_OK, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_ID: usize = 1;
@@ -69,6 +67,7 @@ struct App {
     hwnd: HWND,
     renderer: Option<Renderer>,
     init_error: Option<String>,
+    render_error: Option<String>,
     size: NotchSize,
     dpi: f32,
     scale: f32,
@@ -126,6 +125,7 @@ impl App {
             hwnd,
             renderer,
             init_error,
+            render_error: None,
             size: geometry::IDLE,
             dpi,
             scale: dpi / 96.0,
@@ -187,8 +187,9 @@ impl App {
         let time_text = format!("{:02}.{:02}", st.wHour, st.wMinute);
         let date_short = format!("{}, {} {}", day, st.wDay, month);
         let date_long = format!("{}, {} {} {}", day, st.wDay, month, st.wYear);
-        let changed =
-            time_text != self.time_text || date_short != self.date_short || date_long != self.date_long;
+        let changed = time_text != self.time_text
+            || date_short != self.date_short
+            || date_long != self.date_long;
         if changed {
             self.time_text = time_text;
             self.date_short = date_short;
@@ -280,7 +281,9 @@ impl App {
         self.scale = dpi / 96.0;
 
         if let Some(r) = self.renderer.as_mut() {
-            let _ = r.resize(self.size, self.dpi);
+            if let Err(error) = r.resize(self.size, self.dpi) {
+                self.render_error = Some(format!("Resize surface: {error}"));
+            }
         }
 
         let pw = ((self.size.outer_w() * self.scale).round() as i32).max(1);
@@ -292,7 +295,10 @@ impl App {
         self.win_y = y;
 
         let pts = geometry::region_points(&self.size, self.scale);
-        let gdi_pts: Vec<POINT> = pts.into_iter().map(|(px, py)| POINT { x: px, y: py }).collect();
+        let gdi_pts: Vec<POINT> = pts
+            .into_iter()
+            .map(|(px, py)| POINT { x: px, y: py })
+            .collect();
         unsafe {
             if !gdi_pts.is_empty() {
                 let hrgn = CreatePolygonRgn(&gdi_pts, WINDING);
@@ -386,7 +392,9 @@ impl App {
                         self.hover_since = Some(now);
                         self.dirty = true;
                     }
-                    Some(since) if now.saturating_duration_since(since) >= Duration::from_millis(120) => {
+                    Some(since)
+                        if now.saturating_duration_since(since) >= Duration::from_millis(120) =>
+                    {
                         if !self.force_open {
                             self.set_panel(true, false);
                         }
@@ -403,7 +411,9 @@ impl App {
             } else {
                 match self.outside_since {
                     None => self.outside_since = Some(now),
-                    Some(since) if now.saturating_duration_since(since) >= Duration::from_millis(260) => {
+                    Some(since)
+                        if now.saturating_duration_since(since) >= Duration::from_millis(260) =>
+                    {
                         self.set_panel(false, false);
                     }
                     _ => {}
@@ -419,7 +429,8 @@ impl App {
         }
 
         if self.showing_eyes && !self.panel_open {
-            let sleeping = now.saturating_duration_since(self.last_activity) > Duration::from_secs(30);
+            let sleeping =
+                now.saturating_duration_since(self.last_activity) > Duration::from_secs(30);
             if sleeping != self.sleeping {
                 self.sleeping = sleeping;
                 self.blink_start = None;
@@ -523,8 +534,13 @@ impl App {
             })
         } else {
             let kind = if self.showing_eyes {
-                let sleeping = now.saturating_duration_since(self.last_activity) > Duration::from_secs(30);
-                let closed = if sleeping { 1.0 } else { self.blink_amount(now) };
+                let sleeping =
+                    now.saturating_duration_since(self.last_activity) > Duration::from_secs(30);
+                let closed = if sleeping {
+                    1.0
+                } else {
+                    self.blink_amount(now)
+                };
                 MiniKind::Eyes {
                     gaze: if sleeping { (0.0, 0.0) } else { self.gaze },
                     closed,
@@ -546,30 +562,31 @@ impl App {
         let now = Instant::now();
         let scene = self.build_scene(now);
         if let Some(r) = self.renderer.as_mut() {
-            let _ = r.render(&scene);
+            if let Err(error) = r.render(&scene) {
+                self.render_error = Some(format!("Render frame: {error}"));
+            }
         }
         self.dirty = false;
     }
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         let app = cs.lpCreateParams as *mut App;
-        SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, app as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            app as isize,
+        );
         if !app.is_null() {
             (*app).hwnd = hwnd;
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-        as *mut App;
+    let ptr =
+        GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -606,7 +623,11 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, 0);
+            SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            );
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -695,7 +716,20 @@ fn run() -> Result<()> {
     // without activation so no unpainted rectangle is ever visible.
     app.apply_layout(false);
     app.tick();
-    app.render_now();
+    if let Some(detail) = app.render_error.take() {
+        let message = format!("Ghyna Rust belum dapat menggambar notch.\n\n{detail}");
+        let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(wide.as_ptr()),
+                w!("Ghyna Rust"),
+                MB_OK | MB_ICONERROR,
+            );
+            let _ = DestroyWindow(hwnd);
+        }
+        return Ok(());
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = RegisterHotKey(
