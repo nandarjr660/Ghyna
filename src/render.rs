@@ -245,103 +245,170 @@ pub struct Renderer {
     fmt_tab_idle: IDWriteTextFormat,
 }
 
+macro_rules! step {
+    ($label:expr, $expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(error) => return Err(format!("{}: {:?}", $label, error)),
+        }
+    };
+}
+
 impl Renderer {
-    pub fn new(hwnd: HWND, size: NotchSize, dpi: f32) -> Result<Self> {
+    /// Builds the native pipeline. Errors name the failing step and carry the
+    /// original HRESULT so the startup dialog can report it honestly.
+    pub fn new(hwnd: HWND, size: NotchSize, dpi: f32) -> std::result::Result<Self, String> {
         unsafe {
             let mut d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> =
                 None;
-            D3D11CreateDevice(
-                None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                None,
-            )?;
+            step!(
+                "D3D11CreateDevice",
+                D3D11CreateDevice(
+                    None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    None,
+                )
+            );
             let d3d = d3d_device.expect("D3D11 device");
-            let dxgi: IDXGIDevice = d3d.cast()?;
+            let dxgi: IDXGIDevice = step!("ID3D11Device::cast<IDXGIDevice>", d3d.cast());
 
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            target.SetRoot(&visual)?;
+            let dcomp: IDCompositionDevice =
+                step!("DCompositionCreateDevice", DCompositionCreateDevice(&dxgi));
+            let target = step!("IDCompositionDevice::CreateTargetForHwnd", dcomp.CreateTargetForHwnd(hwnd, true));
+            let visual = step!("IDCompositionDevice::CreateVisual", dcomp.CreateVisual());
+            step!("IDCompositionTarget::SetRoot", target.SetRoot(&visual));
 
-            let d2d: ID2D1Device = D2D1CreateDevice(&dxgi, None)?;
+            let d2d: ID2D1Device = step!("D2D1CreateDevice", D2D1CreateDevice(&dxgi, None));
             // Warm-up call; contexts are obtained per BeginDraw.
-            let _ = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            step!(
+                "ID2D1Device::CreateDeviceContext (warm-up)",
+                d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            );
+            let factory: ID2D1Factory1 = step!(
+                "D2D1CreateFactory",
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+            );
 
             // DirectWrite with in-memory bundled fonts (design.md section 6.1).
-            let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let loader = dwrite.CreateInMemoryFontFileLoader()?;
-            dwrite.RegisterFontFileLoader(&loader)?;
+            let dwrite: IDWriteFactory5 =
+                step!("DWriteCreateFactory(IDWriteFactory5)", DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED));
+            let loader = step!(
+                "IDWriteFactory5::CreateInMemoryFontFileLoader",
+                dwrite.CreateInMemoryFontFileLoader()
+            );
+            step!(
+                "IDWriteFactory::RegisterFontFileLoader",
+                dwrite.RegisterFontFileLoader(&loader)
+            );
 
-            let builder = dwrite.CreateFontSetBuilder()?;
-            let fraunces = loader.CreateInMemoryFontFileReference(
-                &dwrite,
-                FRAUNCES.as_ptr() as *const core::ffi::c_void,
-                FRAUNCES.len() as u32,
-                None::<&windows::core::IUnknown>,
-            )?;
-            let hanken = loader.CreateInMemoryFontFileReference(
-                &dwrite,
-                HANKEN.as_ptr() as *const core::ffi::c_void,
-                HANKEN.len() as u32,
-                None::<&windows::core::IUnknown>,
-            )?;
-            builder.AddFontFile(&fraunces)?;
-            builder.AddFontFile(&hanken)?;
-            let font_set = builder.CreateFontSet()?;
-            let collection: IDWriteFontCollection1 = dwrite.CreateFontCollectionFromFontSet(&font_set)?;
+            let builder = step!(
+                "IDWriteFactory5::CreateFontSetBuilder",
+                dwrite.CreateFontSetBuilder()
+            );
+            let fraunces = step!(
+                "CreateInMemoryFontFileReference(Fraunces)",
+                loader.CreateInMemoryFontFileReference(
+                    &dwrite,
+                    FRAUNCES.as_ptr() as *const core::ffi::c_void,
+                    FRAUNCES.len() as u32,
+                    None::<&windows::core::IUnknown>,
+                )
+            );
+            let hanken = step!(
+                "CreateInMemoryFontFileReference(Hanken Grotesk)",
+                loader.CreateInMemoryFontFileReference(
+                    &dwrite,
+                    HANKEN.as_ptr() as *const core::ffi::c_void,
+                    HANKEN.len() as u32,
+                    None::<&windows::core::IUnknown>,
+                )
+            );
+            step!("IDWriteFontSetBuilder1::AddFontFile(Fraunces)", builder.AddFontFile(&fraunces));
+            step!("IDWriteFontSetBuilder1::AddFontFile(Hanken Grotesk)", builder.AddFontFile(&hanken));
+            let font_set = step!("IDWriteFontSetBuilder::CreateFontSet", builder.CreateFontSet());
+            let collection: IDWriteFontCollection1 = step!(
+                "IDWriteFactory3::CreateFontCollectionFromFontSet",
+                dwrite.CreateFontCollectionFromFontSet(&font_set)
+            );
 
-            let fmt_clock = make_format(
-                &dwrite, &collection, w!("Fraunces"), 450, DWRITE_FONT_STYLE_NORMAL, 16.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
-            let fmt_battery = make_format(
-                &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
-            let fmt_title = make_format(
-                &dwrite, &collection, w!("Fraunces"), 480, DWRITE_FONT_STYLE_NORMAL, 18.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            )?;
-            let fmt_meta = make_format(
-                &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            )?;
-            let fmt_big_clock = make_format(
-                &dwrite, &collection, w!("Fraunces"), 380, DWRITE_FONT_STYLE_NORMAL, 36.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            )?;
-            let fmt_date = make_format(
-                &dwrite, &collection, w!("Hanken Grotesk"), 450, DWRITE_FONT_STYLE_NORMAL, 12.5,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
-            let fmt_tab_active = make_format(
-                &dwrite, &collection, w!("Hanken Grotesk"), 600, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
-            let fmt_tab_idle = make_format(
-                &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
+            let fmt_clock = step!(
+                "CreateTextFormat(Fraunces 16)",
+                make_format(
+                    &dwrite, &collection, w!("Fraunces"), 450, DWRITE_FONT_STYLE_NORMAL, 16.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_battery = step!(
+                "CreateTextFormat(Hanken 11 left)",
+                make_format(
+                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_title = step!(
+                "CreateTextFormat(Fraunces 18)",
+                make_format(
+                    &dwrite, &collection, w!("Fraunces"), 480, DWRITE_FONT_STYLE_NORMAL, 18.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                )
+            );
+            let fmt_meta = step!(
+                "CreateTextFormat(Hanken 11 right)",
+                make_format(
+                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                )
+            );
+            let fmt_big_clock = step!(
+                "CreateTextFormat(Fraunces 36)",
+                make_format(
+                    &dwrite, &collection, w!("Fraunces"), 380, DWRITE_FONT_STYLE_NORMAL, 36.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                )
+            );
+            let fmt_date = step!(
+                "CreateTextFormat(Hanken 12.5)",
+                make_format(
+                    &dwrite, &collection, w!("Hanken Grotesk"), 450, DWRITE_FONT_STYLE_NORMAL, 12.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_tab_active = step!(
+                "CreateTextFormat(Hanken 11 600)",
+                make_format(
+                    &dwrite, &collection, w!("Hanken Grotesk"), 600, DWRITE_FONT_STYLE_NORMAL, 11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_tab_idle = step!(
+                "CreateTextFormat(Hanken 11 500)",
+                make_format(
+                    &dwrite, &collection, w!("Hanken Grotesk"), 500, DWRITE_FONT_STYLE_NORMAL, 11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
 
-            let path = build_path(&factory, &size)?;
+            let path = step!("CreatePathGeometry", build_path(&factory, &size));
             let scale = dpi / 96.0;
             let pw = ((size.outer_w() * scale).round() as i32).max(1) as u32;
             let ph = ((size.height * scale).round() as i32).max(1) as u32;
-            let surface = dcomp.CreateSurface(
-                pw,
-                ph,
-                DXGI_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM.0),
-                DXGI_ALPHA_MODE(DXGI_ALPHA_MODE_PREMULTIPLIED.0),
-            )?;
-            visual.SetContent(&surface)?;
-            dcomp.Commit()?;
+            let surface = step!(
+                "IDCompositionDevice::CreateSurface",
+                dcomp.CreateSurface(
+                    pw,
+                    ph,
+                    DXGI_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM.0),
+                    DXGI_ALPHA_MODE(DXGI_ALPHA_MODE_PREMULTIPLIED.0),
+                )
+            );
+            step!("IDCompositionVisual::SetContent", visual.SetContent(&surface));
+            step!("IDCompositionDevice::Commit", dcomp.Commit());
 
             Ok(Self {
                 dcomp,

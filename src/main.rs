@@ -68,6 +68,7 @@ const MONTHS_ID: [&str; 12] = [
 struct App {
     hwnd: HWND,
     renderer: Option<Renderer>,
+    init_error: Option<String>,
     size: NotchSize,
     dpi: f32,
     scale: f32,
@@ -109,7 +110,10 @@ impl App {
         let now = Instant::now();
         let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
         let dpi = if dpi > 0.0 { dpi } else { 96.0 };
-        let renderer = Renderer::new(hwnd, geometry::IDLE, dpi).ok();
+        let (renderer, init_error) = match Renderer::new(hwnd, geometry::IDLE, dpi) {
+            Ok(renderer) => (Some(renderer), None),
+            Err(error) => (None, Some(error)),
+        };
 
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -121,6 +125,7 @@ impl App {
         let mut app = Self {
             hwnd,
             renderer,
+            init_error,
             size: geometry::IDLE,
             dpi,
             scale: dpi / 96.0,
@@ -666,10 +671,18 @@ fn run() -> Result<()> {
     }
 
     if app.renderer.is_none() {
+        let detail = app
+            .init_error
+            .clone()
+            .unwrap_or_else(|| String::from("Renderer tidak tersedia."));
+        let message = format!(
+            "Renderer Direct2D/DirectComposition gagal dibuat.\n\n{detail}\n\nPrototype tidak dapat berjalan di sesi ini."
+        );
+        let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             MessageBoxW(
                 Some(hwnd),
-                w!("Renderer Direct2D/DirectComposition gagal dibuat. Prototype tidak dapat berjalan di sesi ini."),
+                PCWSTR(wide.as_ptr()),
                 w!("Ghyna Rust"),
                 MB_OK | MB_ICONERROR,
             );
