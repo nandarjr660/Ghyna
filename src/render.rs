@@ -11,13 +11,14 @@ use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateDevice, D2D1CreateFactory, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink,
@@ -43,7 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 
 const FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces.ttf");
 const HANKEN: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
@@ -589,12 +590,39 @@ impl Renderer {
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
         unsafe {
             let mut offset = POINT::default();
-            let ctx: ID2D1DeviceContext = self
+            let dxgi_surface: IDXGISurface = self
                 .surface
                 .BeginDraw(None, &mut offset)
                 .map_err(|e| windows::core::Error::new(e.code(), format!("BeginDraw: {e}")))?;
+            let ctx: ID2D1DeviceContext = self
+                .d2d
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| {
+                    windows::core::Error::new(e.code(), format!("CreateDeviceContext: {e}"))
+                })?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let bitmap = ctx
+                .CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))
+                .map_err(|e| {
+                    windows::core::Error::new(e.code(), format!("CreateBitmapFromDxgiSurface: {e}"))
+                })?;
+            ctx.SetTarget(&bitmap);
             ctx.SetDpi(self.dpi, self.dpi);
+            ctx.SetTransform(&Matrix3x2::translation(
+                offset.x as f32 * 96.0 / self.dpi,
+                offset.y as f32 * 96.0 / self.dpi,
+            ))?;
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            ctx.BeginDraw();
             let transparent = c_transparent();
             ctx.Clear(Some(&transparent as *const D2D1_COLOR_F));
 
@@ -662,6 +690,10 @@ impl Renderer {
                 }
             }
 
+            ctx.EndDraw().map_err(|e| {
+                windows::core::Error::new(e.code(), format!("Direct2D EndDraw: {e}"))
+            })?;
+            ctx.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
             self.surface
                 .EndDraw()
                 .map_err(|e| windows::core::Error::new(e.code(), format!("EndDraw: {e}")))?;
