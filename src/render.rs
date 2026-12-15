@@ -32,12 +32,13 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory6, IDWriteFontCollection2, IDWriteInMemoryFontFileLoader,
-    IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection1,
+    IDWriteInMemoryFontFileLoader, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -155,8 +156,8 @@ fn build_path(factory: &ID2D1Factory1, size: &NotchSize) -> Result<ID2D1Geometry
 
 #[allow(clippy::too_many_arguments)]
 fn make_format(
-    factory: &IDWriteFactory6,
-    collection: &IDWriteFontCollection2,
+    factory: &IDWriteFactory5,
+    collection: &IDWriteFontCollection1,
     family: PCWSTR,
     weight: i32,
     style: DWRITE_FONT_STYLE,
@@ -229,11 +230,11 @@ pub struct Renderer {
     dxgi: IDXGIDevice,
     #[allow(dead_code)]
     d2d: ID2D1Device,
-    dwrite: IDWriteFactory6,
+    dwrite: IDWriteFactory5,
     #[allow(dead_code)]
     loader: IDWriteInMemoryFontFileLoader,
     #[allow(dead_code)]
-    collection: IDWriteFontCollection2,
+    collection: IDWriteFontCollection1,
     factory: ID2D1Factory1,
     path: ID2D1Geometry,
     surface: IDCompositionSurface,
@@ -303,8 +304,8 @@ impl Renderer {
             );
 
             // DirectWrite with in-memory bundled fonts (design.md section 6.1).
-            let dwrite: IDWriteFactory6 = step!(
-                "DWriteCreateFactory(IDWriteFactory6)",
+            let dwrite: IDWriteFactory5 = step!(
+                "DWriteCreateFactory(IDWriteFactory5)",
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
             );
             let loader = step!(
@@ -350,12 +351,18 @@ impl Renderer {
                 "IDWriteFontSetBuilder::CreateFontSet",
                 builder.CreateFontSet()
             );
-            let collection: IDWriteFontCollection2 = step!(
+            let factory6: IDWriteFactory6 =
+                step!("IDWriteFactory5::cast<IDWriteFactory6>", dwrite.cast());
+            let collection2 = step!(
                 "IDWriteFactory6::CreateFontCollectionFromFontSet(TYPOGRAPHIC)",
-                dwrite.CreateFontCollectionFromFontSet(
+                factory6.CreateFontCollectionFromFontSet(
                     &font_set,
                     DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC
                 )
+            );
+            let collection: IDWriteFontCollection1 = step!(
+                "IDWriteFontCollection2::cast<IDWriteFontCollection1>",
+                collection2.cast()
             );
 
             // Verify the custom collection actually exposes both bundled
