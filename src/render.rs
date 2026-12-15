@@ -632,10 +632,7 @@ impl Renderer {
             }
             ctx.SetTarget(&bitmap);
             ctx.SetDpi(self.dpi, self.dpi);
-            ctx.SetTransform(&Matrix3x2::translation(
-                offset.x as f32 * 96.0 / self.dpi,
-                offset.y as f32 * 96.0 / self.dpi,
-            ));
+            ctx.SetTransform(&Matrix3x2::identity());
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             let transparent = c_transparent();
