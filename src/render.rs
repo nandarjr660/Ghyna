@@ -612,6 +612,24 @@ impl Renderer {
                 .map_err(|e| {
                     windows::core::Error::new(e.code(), format!("CreateBitmapFromDxgiSurface: {e}"))
                 })?;
+            static OFFSET_REPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !OFFSET_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let pixels = bitmap.GetPixelSize();
+                let _ = std::fs::write(
+                    std::env::temp_dir().join("GhynaRust-surface-probe.txt"),
+                    format!(
+                        "offset=({}, {}), bitmap={}x{}, dpi={}, logical={}x{}\n",
+                        offset.x,
+                        offset.y,
+                        pixels.width,
+                        pixels.height,
+                        self.dpi,
+                        self.size.outer_w(),
+                        self.size.height
+                    ),
+                );
+            }
             ctx.SetTarget(&bitmap);
             ctx.SetDpi(self.dpi, self.dpi);
             ctx.SetTransform(&Matrix3x2::translation(
