@@ -346,7 +346,7 @@ impl Renderer {
                 ));
             }
             let mut index = 0u32;
-            let mut exists = windows::Win32::Foundation::BOOL(0);
+            let mut exists = windows::core::BOOL(0);
             step!(
                 "FindFamilyName(Fraunces)",
                 collection.FindFamilyName(w!("Fraunces"), &mut index, &mut exists)
@@ -357,7 +357,7 @@ impl Renderer {
                 ));
             }
             let mut index = 0u32;
-            let mut exists = windows::Win32::Foundation::BOOL(0);
+            let mut exists = windows::core::BOOL(0);
             step!(
                 "FindFamilyName(Hanken Grotesk)",
                 collection.FindFamilyName(w!("Hanken Grotesk"), &mut index, &mut exists)
