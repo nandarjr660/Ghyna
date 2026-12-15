@@ -475,7 +475,7 @@ impl Renderer {
         (c_honey(), c_danger(), c_accent())
     }
 
-    fn draw_mini(
+    unsafe fn draw_mini(
         &self,
         ctx: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -524,8 +524,8 @@ impl Renderer {
                 let cx = w / 2.0;
                 let cy = content_h / 2.0;
                 // 10x14 parchment lozenges, 12 apart; hover widens by 1.
-                let base_w = if *hover { 11.0 } else { 10.0 };
-                let base_h = if *hover { 15.0 } else { 14.0 };
+                let base_w: f32 = if *hover { 11.0 } else { 10.0 };
+                let base_h: f32 = if *hover { 15.0 } else { 14.0 };
                 let eye_h = lerp(2.0, base_h, 1.0 - closed.clamp(0.0, 1.0));
                 let eye_w = base_w;
                 let radius: f32 = (eye_w / 2.0).min(eye_h / 2.0);
@@ -565,7 +565,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn draw_panel(
+    unsafe fn draw_panel(
         &self,
         ctx: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
