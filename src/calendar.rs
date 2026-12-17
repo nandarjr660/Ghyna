@@ -169,12 +169,12 @@ fn occurrences(start: i64, rrule: Option<&str>, until: i64) -> Vec<i64> {
     let Some(rrule) = rrule else {
         return vec![start];
     };
-    let fields: HashMap<&str, &str> = rrule
+    let fields: HashMap<String, String> = rrule
         .split(';')
         .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k.trim().to_uppercase().leak(), v.trim()))
+        .map(|(k, v)| (k.trim().to_uppercase(), v.trim().to_string()))
         .collect();
-    let field = |key: &str| fields.get(key).copied();
+    let field = |key: &str| fields.get(key).map(String::as_str);
     let interval: i64 = field("INTERVAL")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
