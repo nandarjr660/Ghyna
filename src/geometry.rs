@@ -15,7 +15,12 @@ pub struct NotchSize {
 
 impl NotchSize {
     pub const fn new(body_w: f32, height: f32, radius: f32, ear: f32) -> Self {
-        Self { body_w, height, radius, ear }
+        Self {
+            body_w,
+            height,
+            radius,
+            ear,
+        }
     }
 
     pub fn outer_w(&self) -> f32 {
@@ -23,10 +28,20 @@ impl NotchSize {
     }
 }
 
-/// Logical states from design.md section 4.2.
-pub const IDLE: NotchSize = NotchSize::new(168.0, 38.0, 18.0, 12.0);
-pub const PANEL: NotchSize = NotchSize::new(480.0, 208.0, 32.0, 22.0);
-pub const PLINTH_H: f32 = 6.0;
+/// Logical notch sizes ported from legacy `+page.svelte` SIZES.
+pub const TUCKED: NotchSize = NotchSize::new(150.0, 6.0, 4.0, 4.0);
+pub const REST: NotchSize = NotchSize::new(150.0, 30.0, 14.0, 10.0);
+pub const ISLAND: NotchSize = NotchSize::new(200.0, 30.0, 14.0, 10.0);
+pub const CHARGING: NotchSize = NotchSize::new(200.0, 30.0, 14.0, 10.0);
+pub const PEEK: NotchSize = NotchSize::new(310.0, 60.0, 19.0, 13.0);
+pub const SHOT: NotchSize = NotchSize::new(360.0, 96.0, 24.0, 16.0);
+pub const NOTIFY: NotchSize = NotchSize::new(380.0, 72.0, 22.0, 14.0);
+pub const CLOCK: NotchSize = NotchSize::new(400.0, 132.0, 30.0, 21.0);
+pub const LYRICS: NotchSize = NotchSize::new(500.0, 140.0, 30.0, 21.0);
+
+/// Transitional aliases used by the shell while pages are ported.
+pub const IDLE: NotchSize = REST;
+pub const PANEL: NotchSize = CLOCK;
 
 fn push_arc(out: &mut Vec<(f32, f32)>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, steps: u32) {
     for i in 1..=steps {

@@ -1,9 +1,8 @@
-//! Ghyna Rust — native Windows notch (M1 transparency + idle prototype).
+//! Ghyna Rust — native Windows notch, legacy shell P1.
 //!
-//! Prototype scope: shaped matte pill with concave ears, plinth and brass
-//! line, real clock/battery, interactive eyes (gaze/blink/sleep), hover/click
-//! panel skeleton with eight labelled tabs and click-through outside the
-//! silhouette. No old Ghyna source, data, or settings are touched here.
+//! Rest clock, interactive gradient eyes, charging cues and the 400x132
+//! clock/calendar page ported 1:1 from Ghyna 1.1.15. No old Ghyna install,
+//! data, or settings are touched here.
 
 #![windows_subsystem = "windows"]
 
@@ -13,8 +12,9 @@ mod render;
 use std::ffi::c_void;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{Datelike, Duration as ChronoDuration, Local};
 use geometry::NotchSize;
-use render::{MiniKind, MiniScene, PanelScene, Renderer, Scene};
+use render::{ClockScene, DayCell, Renderer, RestKind, RestScene, Scene};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -98,6 +98,9 @@ struct App {
     time_text: String,
     date_short: String,
     date_long: String,
+    month_text: String,
+    year_text: String,
+    week_days: [DayCell; 7],
     pct: Option<u32>,
     charging: bool,
 
@@ -151,6 +154,13 @@ impl App {
             time_text: String::new(),
             date_short: String::new(),
             date_long: String::new(),
+            month_text: String::new(),
+            year_text: String::new(),
+            week_days: [DayCell {
+                day: 1,
+                today: false,
+                in_month: true,
+            }; 7],
             pct: None,
             charging: false,
             dirty: true,
@@ -184,16 +194,37 @@ impl App {
             .get(st.wMonth.saturating_sub(1) as usize)
             .copied()
             .unwrap_or("");
-        let time_text = format!("{:02}.{:02}", st.wHour, st.wMinute);
+        let time_text = format!("{:02}:{:02}", st.wHour, st.wMinute);
         let date_short = format!("{}, {} {}", day, st.wDay, month);
         let date_long = format!("{}, {} {} {}", day, st.wDay, month, st.wYear);
+        let year_text = st.wYear.to_string();
+        let today = Local::now().date_naive();
+        let mut week_days = [DayCell {
+            day: 1,
+            today: false,
+            in_month: true,
+        }; 7];
+        for (i, offset) in (-3..=3).enumerate() {
+            let date = today + ChronoDuration::days(offset);
+            week_days[i] = DayCell {
+                day: date.day(),
+                today: offset == 0,
+                in_month: date.month() == today.month(),
+            };
+        }
         let changed = time_text != self.time_text
             || date_short != self.date_short
-            || date_long != self.date_long;
+            || date_long != self.date_long
+            || month != self.month_text
+            || year_text != self.year_text
+            || week_days != self.week_days;
         if changed {
             self.time_text = time_text;
             self.date_short = date_short;
             self.date_long = date_long;
+            self.month_text = month.to_string();
+            self.year_text = year_text;
+            self.week_days = week_days;
         }
         changed
     }
@@ -236,7 +267,7 @@ impl App {
             // Movement outside still wakes a sleeping eye (design.md 9.1:
             // "Aktivitas baru membangunkan mata").
             let dx = lx - (self.size.outer_w() / 2.0);
-            let dy = ly - ((self.size.height - geometry::PLINTH_H) / 2.0);
+            let dy = ly - (self.size.height / 2.0);
             if moved && (dx * dx + dy * dy).sqrt() <= 250.0 {
                 self.last_activity = now;
             }
@@ -262,6 +293,8 @@ impl App {
     fn resize_to_state(&mut self) {
         let new_size = if self.panel_open {
             geometry::PANEL
+        } else if self.charging {
+            geometry::CHARGING
         } else {
             geometry::IDLE
         };
@@ -379,12 +412,15 @@ impl App {
         }
         if self.refresh_power() {
             self.dirty = true;
+            if !self.panel_open {
+                self.resize_to_state();
+            }
         }
 
         let moved = self.update_cursor(now);
         let inside = self.cursor_inside;
 
-        // Hover opens the panel after 120 ms; leaving closes after 260 ms.
+        // Hover opens the panel after 120 ms; leaving closes after 250 ms.
         if !self.panel_open {
             if inside {
                 match self.hover_since {
@@ -412,7 +448,7 @@ impl App {
                 match self.outside_since {
                     None => self.outside_since = Some(now),
                     Some(since)
-                        if now.saturating_duration_since(since) >= Duration::from_millis(260) =>
+                        if now.saturating_duration_since(since) >= Duration::from_millis(250) =>
                     {
                         self.set_panel(false, false);
                     }
@@ -456,37 +492,29 @@ impl App {
                 }
             }
 
-            // Gaze target: cursor within 250 DIP of the eyes, else centre.
-            let e = self.size.ear;
-            let body_w = self.size.body_w;
-            let cx = e + body_w / 2.0;
-            let cy = (self.size.height - geometry::PLINTH_H) / 2.0;
+            // Gaze target: cursor direction from the notch centre, full
+            // deflection once the cursor is ~300 DIP away (legacy emitter).
+            let cx = self.size.outer_w() / 2.0;
+            let cy = self.size.height / 2.0;
             let dx = self.cursor_logical.0 - cx;
             let dy = self.cursor_logical.1 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let mut tx = 0.0f32;
-            let mut ty = 0.0f32;
-            if !self.sleeping && self.cursor_seen && dist > 0.01 && dist <= 250.0 {
-                let mag = 1.5 * (dist / 250.0).min(1.0);
-                tx = dx / dist * mag;
-                ty = dy / dist * mag;
-            }
-            // Hover widens the eyes and makes the pupils look up.
-            if !self.sleeping && inside {
-                tx *= 0.6;
-                ty = ty.min(-1.0);
-            }
-            let k = 1.0 - (-dt.as_secs_f32() / 0.14).exp();
-            let nx = self.gaze.0 + (tx - self.gaze.0) * k;
-            let ny = self.gaze.1 + (ty - self.gaze.1) * k;
-            let (nx, ny) = if (tx - nx).abs() < 0.01 && (ty - ny).abs() < 0.01 {
-                (tx, ty)
-            } else {
-                (nx, ny)
-            };
-            if (nx - self.gaze.0).abs() > 0.005 || (ny - self.gaze.1).abs() > 0.005 {
-                self.gaze = (nx, ny);
-                self.dirty = true;
+            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+            if !self.sleeping && self.cursor_seen && !self.cursor_inside {
+                let reach = (dist / 300.0).min(1.0);
+                let tx = dx / dist * reach;
+                let ty = dy / dist * reach;
+                let k = 1.0 - (-dt.as_secs_f32() / 0.14).exp();
+                let nx = self.gaze.0 + (tx - self.gaze.0) * k;
+                let ny = self.gaze.1 + (ty - self.gaze.1) * k;
+                let (nx, ny) = if (tx - nx).abs() < 0.01 && (ty - ny).abs() < 0.01 {
+                    (tx, ty)
+                } else {
+                    (nx, ny)
+                };
+                if (nx - self.gaze.0).abs() > 0.005 || (ny - self.gaze.1).abs() > 0.005 {
+                    self.gaze = (nx, ny);
+                    self.dirty = true;
+                }
             }
             if moved && inside {
                 self.dirty = true;
@@ -500,56 +528,46 @@ impl App {
         }
     }
 
-    fn rail_hover(&self) -> bool {
-        if !self.panel_open {
-            return false;
+    /// Cursor proximity to the eyes: 1 right at the notch, 0 from 250 DIP.
+    fn companion_near(&self) -> f32 {
+        if !self.cursor_seen {
+            return 0.0;
         }
-        let e = self.size.ear;
-        let x0 = e + 16.0;
-        let x1 = e + self.size.body_w - 16.0;
-        let (cx, cy) = self.cursor_logical;
-        cy >= 156.0 && cy <= 188.0 && cx >= x0 && cx <= x1 && (cx < x0 + 24.0 || cx > x1 - 24.0)
+        let dx = self.cursor_logical.0 - self.size.outer_w() / 2.0;
+        let dy = self.cursor_logical.1 - self.size.height / 2.0;
+        let dist = (dx * dx + dy * dy).sqrt();
+        (1.0 - dist / 250.0).clamp(0.0, 1.0)
     }
 
     fn build_scene(&self, now: Instant) -> Scene {
         if self.panel_open {
-            let status = match self.pct {
-                Some(p) => {
-                    if self.charging {
-                        format!("Baterai {p}% - mengisi daya")
-                    } else {
-                        format!("Baterai {p}%")
-                    }
-                }
-                None => String::from("Baterai tidak terdeteksi"),
-            };
-            Scene::Panel(PanelScene {
-                title: String::from("Kini"),
-                meta: self.date_short.clone(),
-                clock: self.time_text.clone(),
-                date: self.date_long.clone(),
-                status,
-                selected: 0,
-                rail_hover: self.rail_hover(),
+            Scene::Clock(ClockScene {
+                time: self.time_text.clone(),
+                month: self.month_text.clone(),
+                year: self.year_text.clone(),
+                days: self.week_days,
+                agenda: String::from("Tidak ada tugas atau agenda hari ini"),
+                pct: self.pct,
+                charging: self.charging,
             })
         } else {
             let kind = if self.showing_eyes {
-                let sleeping =
-                    now.saturating_duration_since(self.last_activity) > Duration::from_secs(30);
+                let sleeping = self.sleeping;
                 let closed = if sleeping {
                     1.0
                 } else {
                     self.blink_amount(now)
                 };
-                MiniKind::Eyes {
-                    gaze: if sleeping { (0.0, 0.0) } else { self.gaze },
+                RestKind::Eyes {
+                    look: if sleeping { (0.0, 0.0) } else { self.gaze },
+                    near: if sleeping { 0.0 } else { self.companion_near() },
                     closed,
-                    hover: self.cursor_inside,
+                    sleeping,
                 }
             } else {
-                MiniKind::Clock
+                RestKind::Clock
             };
-            Scene::Mini(MiniScene {
+            Scene::Rest(RestScene {
                 time: self.time_text.clone(),
                 pct: self.pct,
                 charging: self.charging,
@@ -714,7 +732,7 @@ fn run() -> Result<()> {
 
     // Initial layout without showing; render the first frame, then show
     // without activation so no unpainted rectangle is ever visible.
-    app.apply_layout(false);
+    app.resize_to_state();
     app.tick();
     if let Some(detail) = app.render_error.take() {
         let message = format!("Ghyna Rust belum dapat menggambar notch.\n\n{detail}");

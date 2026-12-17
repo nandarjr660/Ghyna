@@ -1,28 +1,28 @@
 //! Native Direct2D + DirectComposition renderer for the Ghyna Rust notch.
 //!
-//! Prototype scope (M1): matte black pill with concave ears, plinth + brass
-//! line, real clock/battery, interactive eyes and a Kini panel skeleton.
-//! Everything is drawn in DIPs; the composition surface is physical pixels.
+//! P1 legacy shell: green-to-black notch with concave ears, rest clock and
+//! gradient eyes, plus the 400x132 clock/calendar page. Everything is drawn
+//! in DIPs; the composition surface is physical pixels.
 
 use std::mem::ManuallyDrop;
 
-use crate::geometry::{self, NotchSize, PLINTH_H};
+use crate::geometry::{self, NotchSize};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateDevice, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink,
-    ID2D1Layer, ID2D1SolidColorBrush,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -33,13 +33,14 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection1,
-    IDWriteInMemoryFontFileLoader, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
+    DWriteCreateFactory, IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection,
+    IDWriteFontCollection1, IDWriteInMemoryFontFileLoader, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -185,40 +186,73 @@ fn make_format(
     Ok(format)
 }
 
-pub struct MiniScene {
+#[allow(clippy::too_many_arguments)]
+fn make_system_format(
+    factory: &IDWriteFactory5,
+    family: PCWSTR,
+    weight: i32,
+    style: DWRITE_FONT_STYLE,
+    size: f32,
+    align: DWRITE_TEXT_ALIGNMENT,
+    valign: DWRITE_PARAGRAPH_ALIGNMENT,
+) -> Result<IDWriteTextFormat> {
+    let format = unsafe {
+        factory.CreateTextFormat(
+            family,
+            None::<&IDWriteFontCollection>,
+            DWRITE_FONT_WEIGHT(weight),
+            style,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("id-ID"),
+        )
+    }?;
+    unsafe {
+        let _ = format.SetTextAlignment(align);
+        let _ = format.SetParagraphAlignment(valign);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    Ok(format)
+}
+
+pub struct RestScene {
     pub time: String,
     pub pct: Option<u32>,
     pub charging: bool,
-    pub kind: MiniKind,
+    pub kind: RestKind,
 }
 
-pub enum MiniKind {
+pub enum RestKind {
     Clock,
     Eyes {
-        gaze: (f32, f32),
+        look: (f32, f32),
+        near: f32,
         closed: f32,
-        hover: bool,
+        sleeping: bool,
     },
 }
 
-pub struct PanelScene {
-    pub title: String,
-    pub meta: String,
-    pub clock: String,
-    pub date: String,
-    pub status: String,
-    pub selected: usize,
-    pub rail_hover: bool,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DayCell {
+    pub day: u32,
+    pub today: bool,
+    pub in_month: bool,
+}
+
+pub struct ClockScene {
+    pub time: String,
+    pub month: String,
+    pub year: String,
+    pub days: [DayCell; 7],
+    pub agenda: String,
+    pub pct: Option<u32>,
+    pub charging: bool,
 }
 
 pub enum Scene {
-    Mini(MiniScene),
-    Panel(PanelScene),
+    Rest(RestScene),
+    Clock(ClockScene),
 }
-
-pub const TAB_LABELS: [&str; 8] = [
-    "Kini", "Musik", "Tugas", "Fokus", "Air", "Rak", "Klip", "Notif",
-];
 
 pub struct Renderer {
     dcomp: IDCompositionDevice,
@@ -242,14 +276,17 @@ pub struct Renderer {
     size: NotchSize,
     dpi: f32,
 
-    fmt_clock: IDWriteTextFormat,
-    fmt_battery: IDWriteTextFormat,
-    fmt_title: IDWriteTextFormat,
-    fmt_meta: IDWriteTextFormat,
-    fmt_big_clock: IDWriteTextFormat,
-    fmt_date: IDWriteTextFormat,
-    fmt_tab_active: IDWriteTextFormat,
-    fmt_tab_idle: IDWriteTextFormat,
+    fmt_rest_time: IDWriteTextFormat,
+    fmt_rest_pct: IDWriteTextFormat,
+    fmt_rest_pct_left: IDWriteTextFormat,
+    fmt_charge_time: IDWriteTextFormat,
+    fmt_charge_pct: IDWriteTextFormat,
+    fmt_clock_time: IDWriteTextFormat,
+    fmt_month: IDWriteTextFormat,
+    fmt_year: IDWriteTextFormat,
+    fmt_day: IDWriteTextFormat,
+    fmt_today: IDWriteTextFormat,
+    fmt_agenda: IDWriteTextFormat,
 }
 
 macro_rules! step {
@@ -408,107 +445,135 @@ impl Renderer {
                 ));
             }
 
-            let fmt_clock = step!(
-                "CreateTextFormat(Fraunces 16)",
-                make_format(
+            let fmt_rest_time = step!(
+                "CreateTextFormat(Segoe UI 14 700)",
+                make_system_format(
                     &dwrite,
-                    &collection,
-                    w!("Fraunces"),
-                    450,
+                    w!("Segoe UI"),
+                    700,
                     DWRITE_FONT_STYLE_NORMAL,
-                    16.0,
+                    14.0,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
-            let fmt_battery = step!(
-                "CreateTextFormat(Hanken 11 left)",
-                make_format(
+            let fmt_rest_pct = step!(
+                "CreateTextFormat(Segoe UI 11 600 right)",
+                make_system_format(
                     &dwrite,
-                    &collection,
-                    w!("Hanken Grotesk"),
-                    500,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    11.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                )
-            );
-            let fmt_title = step!(
-                "CreateTextFormat(Fraunces 18)",
-                make_format(
-                    &dwrite,
-                    &collection,
-                    w!("Fraunces"),
-                    480,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    18.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                )
-            );
-            let fmt_meta = step!(
-                "CreateTextFormat(Hanken 11 right)",
-                make_format(
-                    &dwrite,
-                    &collection,
-                    w!("Hanken Grotesk"),
-                    500,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    11.0,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                )
-            );
-            let fmt_big_clock = step!(
-                "CreateTextFormat(Fraunces 36)",
-                make_format(
-                    &dwrite,
-                    &collection,
-                    w!("Fraunces"),
-                    380,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    36.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                )
-            );
-            let fmt_date = step!(
-                "CreateTextFormat(Hanken 12.5)",
-                make_format(
-                    &dwrite,
-                    &collection,
-                    w!("Hanken Grotesk"),
-                    450,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    12.5,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                )
-            );
-            let fmt_tab_active = step!(
-                "CreateTextFormat(Hanken 11 600)",
-                make_format(
-                    &dwrite,
-                    &collection,
-                    w!("Hanken Grotesk"),
+                    w!("Segoe UI"),
                     600,
                     DWRITE_FONT_STYLE_NORMAL,
                     11.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_rest_pct_left = step!(
+                "CreateTextFormat(Segoe UI 11 600 left)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_charge_time = step!(
+                "CreateTextFormat(Segoe UI 15 700)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    700,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    15.0,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
-            let fmt_tab_idle = step!(
-                "CreateTextFormat(Hanken 11 500)",
-                make_format(
+            let fmt_charge_pct = step!(
+                "CreateTextFormat(Segoe UI 12 800 left)",
+                make_system_format(
                     &dwrite,
-                    &collection,
-                    w!("Hanken Grotesk"),
+                    w!("Segoe UI"),
+                    800,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    12.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_clock_time = step!(
+                "CreateTextFormat(Segoe UI 34 750)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    750,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    34.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_month = step!(
+                "CreateTextFormat(Segoe UI 14 500)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
                     500,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    14.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_year = step!(
+                "CreateTextFormat(Segoe UI 14 750 right)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    750,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    14.0,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_day = step!(
+                "CreateTextFormat(Consolas 11 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    400,
                     DWRITE_FONT_STYLE_NORMAL,
                     11.0,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_today = step!(
+                "CreateTextFormat(Consolas 11 800)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    800,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_agenda = step!(
+                "CreateTextFormat(Segoe UI 10.5 500)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    500,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
@@ -547,14 +612,17 @@ impl Renderer {
                 surface,
                 size,
                 dpi,
-                fmt_clock,
-                fmt_battery,
-                fmt_title,
-                fmt_meta,
-                fmt_big_clock,
-                fmt_date,
-                fmt_tab_active,
-                fmt_tab_idle,
+                fmt_rest_time,
+                fmt_rest_pct,
+                fmt_rest_pct_left,
+                fmt_charge_time,
+                fmt_charge_pct,
+                fmt_clock_time,
+                fmt_month,
+                fmt_year,
+                fmt_day,
+                fmt_today,
+                fmt_agenda,
             })
         }
     }
@@ -623,65 +691,58 @@ impl Renderer {
             let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
                 windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
             })?;
-            // Filled silhouette (opaque warm black).
+
+            // Legacy notch material: opaque silhouette with a radial tint at
+            // the bottom centre fading to black at 82% of the ellipse.
+            let black = c_black();
+            set_color(&brush, &black);
             ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
-            // Plinth and brass line are clipped to the silhouette with a layer
-            // mask sharing the same path as fill/region/hit-test.
-            let mut params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: rect(0.0, 0.0, self.size.outer_w(), self.size.height),
-                geometricMask: ManuallyDrop::new(Some(self.path.clone())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            ctx.PushLayer(&params, None::<&ID2D1Layer>);
-
+            let w = self.size.outer_w();
             let h = self.size.height;
-            let e = self.size.ear;
-            let body_w = self.size.body_w;
-
-            // Deep plinth band at the bottom 6 DIP.
-            set_color(&brush, &c_shell_deep());
-            ctx.FillRectangle(&rect(0.0, h - PLINTH_H, self.size.outer_w(), h), &brush);
-            // 1px brass line on top of the plinth, inset 8 from body edges.
-            set_color(&brush, &c_brass());
-            ctx.FillRectangle(
-                &rect(e + 8.0, h - PLINTH_H, e + body_w - 8.0, h - PLINTH_H + 1.0),
-                &brush,
-            );
+            let (charging, pct) = match scene {
+                Scene::Rest(rest) => (rest.charging, rest.pct),
+                Scene::Clock(clock) => (clock.charging, clock.pct),
+            };
+            let top = notch_tint(charging, pct);
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.82,
+                    color: black,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: black,
+                },
+            ];
+            let stop_collection = ctx
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .map_err(|e| {
+                    windows::core::Error::new(
+                        e.code(),
+                        format!("CreateGradientStopCollection: {e}"),
+                    )
+                })?;
+            let radial_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2::new(w / 2.0, h),
+                gradientOriginOffset: Vector2::new(0.0, 0.0),
+                radiusX: w * 0.60,
+                radiusY: h * 1.35,
+            };
+            let radial = ctx
+                .CreateRadialGradientBrush(&radial_props, None, &stop_collection)
+                .map_err(|e| {
+                    windows::core::Error::new(e.code(), format!("CreateRadialGradientBrush: {e}"))
+                })?;
+            ctx.FillGeometry(&self.path, &radial, None::<&ID2D1Brush>);
 
             match scene {
-                Scene::Mini(mini) => {
-                    // Charging progress in moss, inside the plinth.
-                    if mini.charging {
-                        if let Some(pct) = mini.pct {
-                            let frac = (pct.min(100) as f32) / 100.0;
-                            if frac > 0.0 {
-                                set_color(&brush, &c_moss());
-                                ctx.FillRectangle(
-                                    &rect(
-                                        e + 8.0,
-                                        h - 4.0,
-                                        e + 8.0 + (body_w - 16.0) * frac,
-                                        h - 2.0,
-                                    ),
-                                    &brush,
-                                );
-                            }
-                        }
-                    }
-                    ctx.PopLayer();
-                    release_layer(&mut params);
-                    self.draw_mini(&ctx, &brush, mini)?;
-                }
-                Scene::Panel(panel) => {
-                    ctx.PopLayer();
-                    release_layer(&mut params);
-                    self.draw_panel(&ctx, &brush, panel)?;
-                }
+                Scene::Rest(rest) => self.draw_rest(&ctx, &brush, rest)?,
+                Scene::Clock(clock) => self.draw_clock(&ctx, &brush, clock)?,
             }
 
             ctx.EndDraw(None, None).map_err(|e| {
@@ -698,290 +759,526 @@ impl Renderer {
         Ok(())
     }
 
-    // Remaining token helpers are kept for the pages that follow M1.
-    #[allow(dead_code)]
-    fn _tokens() -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
-        (c_honey(), c_danger(), c_accent())
-    }
-
-    unsafe fn draw_mini(
+    unsafe fn draw_rest(
         &self,
         ctx: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
-        mini: &MiniScene,
+        rest: &RestScene,
     ) -> Result<()> {
-        let w = self.size.outer_w();
         let h = self.size.height;
-        let content_h = h - PLINTH_H;
         let e = self.size.ear;
-        let body_w = self.size.body_w;
+        let body_right = e + self.size.body_w;
 
-        match &mini.kind {
-            MiniKind::Clock => {
-                let center = rect(e, 0.0, e + body_w, content_h);
-                set_color(brush, &c_ink());
-                draw_text(ctx, brush, &mini.time, &self.fmt_clock, center);
+        if rest.charging {
+            // Charge layer: percentage left, eyes (or 15px time) centre,
+            // outlined lightning cue right, 18px inset from the body edges.
+            if let Some(pct) = rest.pct {
+                set_color(brush, &rgba(0x8f, 0xd0, 0xe8, 1.0));
+                draw_text(
+                    ctx,
+                    brush,
+                    &format!("{pct}%"),
+                    &self.fmt_charge_pct,
+                    rect(e + 18.0, 0.0, e + 18.0 + 80.0, h),
+                );
+            }
+            match &rest.kind {
+                RestKind::Eyes {
+                    look,
+                    near,
+                    closed,
+                    sleeping,
+                } => self.draw_eyes(
+                    ctx,
+                    brush,
+                    rest.charging,
+                    rest.pct,
+                    *look,
+                    *near,
+                    *closed,
+                    *sleeping,
+                )?,
+                RestKind::Clock => {
+                    set_color(brush, &c_ghost());
+                    draw_text(
+                        ctx,
+                        brush,
+                        &rest.time,
+                        &self.fmt_charge_time,
+                        rect(e, 0.0, body_right, h),
+                    );
+                }
+            }
+            self.draw_bolt(ctx, brush, body_right - 18.0 - 16.0, (h - 16.0) / 2.0)?;
+            return Ok(());
+        }
 
-                if let Some(pct) = mini.pct {
-                    let text = format!("{pct}%");
-                    if mini.charging {
-                        // Percentage on the left, moss battery icon on the right.
-                        set_color(brush, &c_ink2());
-                        draw_text(
-                            ctx,
-                            brush,
-                            &text,
-                            &self.fmt_battery,
-                            rect(e + 12.0, 0.0, e + 48.0, content_h),
-                        );
-                        set_color(brush, &c_moss());
-                        draw_battery_icon(ctx, brush, w - e - 26.0, content_h / 2.0, pct);
+        match &rest.kind {
+            RestKind::Clock => {
+                set_color(brush, &c_ghost());
+                draw_text(
+                    ctx,
+                    brush,
+                    &rest.time,
+                    &self.fmt_rest_time,
+                    rect(e, 0.0, body_right, h),
+                );
+                if let Some(pct) = rest.pct {
+                    let color = if pct <= 15 {
+                        rgba(0xf0, 0x80, 0x80, 1.0)
                     } else {
-                        let color = if pct <= 15 { c_danger() } else { c_ink2() };
-                        set_color(brush, &color);
-                        draw_text(
-                            ctx,
-                            brush,
-                            &text,
-                            &self.fmt_battery,
-                            rect(w - e - 52.0, 0.0, w - e - 12.0, content_h),
-                        );
-                    }
-                }
-            }
-            MiniKind::Eyes {
-                gaze,
-                closed,
-                hover,
-            } => {
-                let cx = w / 2.0;
-                let cy = content_h / 2.0;
-                // 10x14 parchment lozenges, 12 apart; hover widens by 1.
-                let base_w: f32 = if *hover { 11.0 } else { 10.0 };
-                let base_h: f32 = if *hover { 15.0 } else { 14.0 };
-                let eye_h = lerp(2.0, base_h, 1.0 - closed.clamp(0.0, 1.0));
-                let eye_w = base_w;
-                let radius: f32 = (eye_w / 2.0).min(eye_h / 2.0);
-
-                for side in [-1.0_f32, 1.0] {
-                    let ex = cx + side * 11.0;
-                    set_color(brush, &c_ink());
-                    let eye = D2D1_ROUNDED_RECT {
-                        rect: rect(
-                            ex - eye_w / 2.0,
-                            cy - eye_h / 2.0,
-                            ex + eye_w / 2.0,
-                            cy + eye_h / 2.0,
-                        ),
-                        radiusX: radius,
-                        radiusY: radius,
+                        c_muted()
                     };
-                    ctx.FillRoundedRectangle(&eye, brush);
-
-                    if *closed < 0.7 && eye_h > 4.0 {
-                        // Espresso pupil 3.5 across, shifted by gaze within 1.5.
-                        let px = ex + gaze.0.clamp(-1.5, 1.5);
-                        let py = cy + gaze.1.clamp(-1.5, 1.5);
-                        set_color(brush, &c_espresso());
-                        let pupil = D2D1_ELLIPSE {
-                            point: Vector2::new(px, py),
-                            radiusX: 1.75,
-                            radiusY: 1.75,
-                        };
-                        ctx.FillEllipse(&pupil, brush);
-                    }
-                }
-
-                if mini.charging {
-                    if let Some(pct) = mini.pct {
-                        set_color(brush, &c_moss());
-                        draw_battery_icon(ctx, brush, w - e - 26.0, cy, pct);
-                    }
+                    set_color(brush, &color);
+                    draw_text(
+                        ctx,
+                        brush,
+                        &format!("{pct}%"),
+                        &self.fmt_rest_pct,
+                        rect(body_right - 12.0 - 64.0, 0.0, body_right - 12.0, h),
+                    );
                 }
             }
+            RestKind::Eyes {
+                look,
+                near,
+                closed,
+                sleeping,
+            } => self.draw_eyes(
+                ctx,
+                brush,
+                rest.charging,
+                rest.pct,
+                *look,
+                *near,
+                *closed,
+                *sleeping,
+            )?,
         }
         Ok(())
     }
 
-    unsafe fn draw_panel(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_eyes(
         &self,
         ctx: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
-        panel: &PanelScene,
+        charging: bool,
+        pct: Option<u32>,
+        look: (f32, f32),
+        near: f32,
+        closed: f32,
+        sleeping: bool,
     ) -> Result<()> {
-        let e = self.size.ear;
-        let body_w = self.size.body_w;
-        let x0 = e + 16.0;
-        let x1 = e + body_w - 16.0;
+        let cx = self.size.outer_w() / 2.0;
+        let cy = self.size.height / 2.0;
+        let (top, bottom, glow) = eye_colors(charging, pct);
 
-        // Header: title 18 Fraunces, meta 11 right, 24x2 terracotta underline.
-        set_color(brush, &c_ink());
-        draw_text(
-            ctx,
-            brush,
-            &panel.title,
-            &self.fmt_title,
-            rect(x0, 12.0, x0 + 240.0, 44.0),
-        );
-        set_color(brush, &c_accent());
-        ctx.FillRectangle(&rect(x0, 40.0, x0 + 24.0, 42.0), brush);
-        set_color(brush, &c_ink2());
-        draw_text(
-            ctx,
-            brush,
-            &panel.meta,
-            &self.fmt_meta,
-            rect(x1 - 240.0, 16.0, x1, 34.0),
-        );
-
-        // Content (prototype shows real clock, date and battery status).
-        set_color(brush, &c_ink());
-        draw_text(
-            ctx,
-            brush,
-            &panel.clock,
-            &self.fmt_big_clock,
-            rect(x0, 50.0, x0 + 300.0, 98.0),
-        );
-        set_color(brush, &c_ink2());
-        draw_text(
-            ctx,
-            brush,
-            &panel.date,
-            &self.fmt_date,
-            rect(x0, 100.0, x1, 118.0),
-        );
-        set_color(brush, &c_ink3());
-        draw_text(
-            ctx,
-            brush,
-            &panel.status,
-            &self.fmt_date,
-            rect(x0, 122.0, x1, 142.0),
-        );
-
-        // Divider above the tab rail.
-        set_color(brush, &c_line());
-        ctx.FillRectangle(&rect(x0, 152.0, x1, 153.0), brush);
-
-        // Rail: two 24px arrow zones + eight 50px tabs = 448px content width.
-        let rail_y = 156.0;
-        let arrow_w = 24.0;
-        let tabs_x = x0 + arrow_w;
-        let tab_w = (x1 - x0 - 2.0 * arrow_w) / 8.0;
-
-        if panel.rail_hover {
-            set_color(brush, &c_ink3());
-            // Left chevron.
-            let la = D2D1_ROUNDED_RECT {
-                rect: rect(x0 + 9.0, rail_y + 11.0, x0 + 11.0, rail_y + 21.0),
-                radiusX: 1.0,
-                radiusY: 1.0,
-            };
-            ctx.FillRoundedRectangle(&la, brush);
-            // Right chevron.
-            let ra = D2D1_ROUNDED_RECT {
-                rect: rect(x1 - 11.0, rail_y + 11.0, x1 - 9.0, rail_y + 21.0),
-                radiusX: 1.0,
-                radiusY: 1.0,
-            };
-            ctx.FillRoundedRectangle(&ra, brush);
-        }
-
-        for (i, label) in TAB_LABELS.iter().enumerate() {
-            let tx = tabs_x + tab_w * i as f32;
-            let active = i == panel.selected;
-            let fmt = if active {
-                &self.fmt_tab_active
-            } else {
-                &self.fmt_tab_idle
-            };
-            let color = if active { c_ink() } else { c_ink3() };
-            set_color(brush, &color);
-            draw_text(
-                ctx,
-                brush,
-                label,
-                fmt,
-                rect(tx, rail_y, tx + tab_w, rail_y + 32.0),
-            );
-            if active {
-                let cx = tx + tab_w / 2.0;
-                set_color(brush, &c_accent());
-                ctx.FillRectangle(
-                    &rect(cx - 12.0, rail_y + 29.0, cx + 12.0, rail_y + 31.0),
+        if sleeping {
+            // `.eyes.sleep`: no gaze/near transform; 8.4x2.8 pills shifted
+            // down 4px, alpha .58, faint white glow.
+            set_color(brush, &rgba(glow.0, glow.1, glow.2, 0.10));
+            for side in [-1.0f32, 1.0] {
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx + side * 11.7, cy + 4.0),
+                        radiusX: 4.2 + 1.8,
+                        radiusY: 1.4 + 1.8,
+                    },
                     brush,
                 );
             }
+            for side in [-1.0f32, 1.0] {
+                let starts = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: rgba(top.0, top.1, top.2, 0.58),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: rgba(bottom.0, bottom.1, bottom.2, 0.58),
+                    },
+                ];
+                let coll = ctx.CreateGradientStopCollection(
+                    &starts,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let ex = cx + side * 11.7;
+                let ey = cy + 4.0;
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2::new(ex, ey - 1.4),
+                    endPoint: Vector2::new(ex, ey + 1.4),
+                };
+                let grad = ctx.CreateLinearGradientBrush(&props, None, &coll)?;
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(ex, ey),
+                        radiusX: 4.2,
+                        radiusY: 1.4,
+                    },
+                    &grad,
+                );
+            }
+            return Ok(());
+        }
+
+        let lx = look.0.clamp(-1.0, 1.0);
+        let ly = look.1.clamp(-1.0, 1.0);
+        let near = near.clamp(0.0, 1.0);
+        let scale = 1.0 + near * 0.25;
+        let shift_x = lx * 9.0;
+        let shift_y = ly * 4.0;
+        let eye_h = 12.4 * (1.0 - 0.9 * closed.clamp(0.0, 1.0));
+        let rx = 4.2 * scale;
+        let ry = eye_h / 2.0 * scale;
+
+        // Soft white/blue glow approximating the legacy box-shadow.
+        set_color(brush, &rgba(glow.0, glow.1, glow.2, 0.06));
+        for side in [-1.0f32, 1.0] {
+            let ex = cx + shift_x + side * 11.7 * scale;
+            let ey = cy + shift_y;
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(ex, ey),
+                    radiusX: rx + 7.0,
+                    radiusY: ry + 8.0,
+                },
+                brush,
+            );
+        }
+        set_color(brush, &rgba(glow.0, glow.1, glow.2, 0.12));
+        for side in [-1.0f32, 1.0] {
+            let ex = cx + shift_x + side * 11.7 * scale;
+            let ey = cy + shift_y;
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(ex, ey),
+                    radiusX: rx + 2.0,
+                    radiusY: ry + 2.8,
+                },
+                brush,
+            );
+        }
+
+        for side in [-1.0f32, 1.0] {
+            let ex = cx + shift_x + side * 11.7 * scale;
+            let ey = cy + shift_y;
+            let starts = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(top.0, top.1, top.2, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(bottom.0, bottom.1, bottom.2, 1.0),
+                },
+            ];
+            let coll =
+                ctx.CreateGradientStopCollection(&starts, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2::new(ex, ey - ry),
+                endPoint: Vector2::new(ex, ey + ry),
+            };
+            let grad = ctx.CreateLinearGradientBrush(&props, None, &coll)?;
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(ex, ey),
+                    radiusX: rx,
+                    radiusY: ry,
+                },
+                &grad,
+            );
         }
         Ok(())
     }
-}
 
-fn release_layer(params: &mut D2D1_LAYER_PARAMETERS1) {
-    unsafe {
-        ManuallyDrop::drop(&mut params.geometricMask);
-        ManuallyDrop::drop(&mut params.opacityBrush);
+    /// Outlined lightning cue from the legacy charge layer SVG
+    /// (`M13 2 5 13h6l-1 9 8-11h-6z`, 24 viewBox, 16x16, 2px stroke).
+    unsafe fn draw_bolt(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        left: f32,
+        top: f32,
+    ) -> Result<()> {
+        let s = 16.0 / 24.0;
+        let raw = [
+            (13.0, 2.0),
+            (5.0, 13.0),
+            (11.0, 13.0),
+            (10.0, 22.0),
+            (18.0, 11.0),
+            (12.0, 11.0),
+        ];
+        let pts: Vec<(f32, f32)> = raw
+            .iter()
+            .map(|(x, y)| (left + x * s, top + y * s))
+            .collect();
+        let bolt = polygon_path(&self.factory, &pts)?;
+        set_color(brush, &rgba(0x8f, 0xd0, 0xe8, 1.0));
+        ctx.DrawGeometry(
+            &bolt,
+            brush,
+            2.0 * s,
+            None::<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+        )?;
+        Ok(())
+    }
+
+    unsafe fn draw_clock(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        clock: &ClockScene,
+    ) -> Result<()> {
+        let h = self.size.height;
+        let e = self.size.ear;
+        let body_w = self.size.body_w;
+
+        // Legacy `.clock-home`: inset 15px 18px 14px, columns 88 / 1fr / 88.
+        let x0 = e + 18.0;
+        let x1 = e + body_w - 18.0;
+        let y0 = 15.0;
+        let y1 = h - 14.0;
+        let mid_x = x0 + 88.0;
+        let mid_right = x1 - 88.0;
+
+        // ---- time column (88 wide): HH / rule / MM stacked -----------------
+        let (hours, minutes) = match clock.time.split_once(':') {
+            Some((hh, mm)) => (hh, mm),
+            None => (clock.time.as_str(), ""),
+        };
+        let pcx = x0 + 44.0;
+        let line_h = 34.0 * 0.82;
+        let gap = 9.0;
+        let rule_h = 2.5;
+        let block_h = line_h * 2.0 + gap * 2.0 + rule_h;
+        let block_top = y0 + ((y1 - y0) - block_h) / 2.0;
+        set_color(brush, &c_ghost());
+        draw_text(
+            ctx,
+            brush,
+            hours,
+            &self.fmt_clock_time,
+            rect(pcx - 56.0, block_top, pcx + 56.0, block_top + line_h),
+        );
+        set_color(brush, &c_rule());
+        let rule_top = block_top + line_h + gap;
+        ctx.FillRectangle(
+            &rect(pcx - 26.0, rule_top, pcx + 26.0, rule_top + rule_h),
+            brush,
+        );
+        draw_text(
+            ctx,
+            brush,
+            minutes,
+            &self.fmt_clock_time,
+            rect(
+                pcx - 56.0,
+                rule_top + rule_h + gap,
+                pcx + 56.0,
+                rule_top + rule_h + gap + line_h,
+            ),
+        );
+
+        // ---- calendar column (188 wide, borders 2.5px, padding 20) ---------
+        set_color(brush, &c_rule());
+        ctx.FillRectangle(&rect(mid_x, y0, mid_x + 2.5, y1), brush);
+        ctx.FillRectangle(&rect(mid_right - 2.5, y0, mid_right, y1), brush);
+
+        let content_l = mid_x + 2.5 + 20.0;
+        let content_r = mid_right - 2.5 - 20.0;
+        let content_w = content_r - content_l;
+
+        // Header: month at 50% ghost, year weight 750. With the empty agenda
+        // paragraph growing in the flex column, the block is top-aligned.
+        let header_top = y0;
+        let header_h = 14.0;
+        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.5));
+        draw_text(
+            ctx,
+            brush,
+            &clock.month,
+            &self.fmt_month,
+            rect(content_l, header_top, content_r, header_top + header_h),
+        );
+        set_color(brush, &c_ghost());
+        draw_text(
+            ctx,
+            brush,
+            &clock.year,
+            &self.fmt_year,
+            rect(content_l, header_top, content_r, header_top + header_h),
+        );
+
+        // Seven day cells, 25px tall, shrunk to 143/7 wide each.
+        let days_top = header_top + header_h + 14.0;
+        let days_h = 25.0;
+        let cell_w = content_w / 7.0;
+        let accent = accent_color(clock.charging, clock.pct);
+        for (i, day) in clock.days.iter().enumerate() {
+            let cell_l = content_l + i as f32 * cell_w;
+            let cell = rect(cell_l, days_top, cell_l + cell_w, days_top + days_h);
+            if day.today {
+                // background: eye accent 30%, radius 3px, soft accent shadow.
+                set_color(brush, &rgba(accent.0, accent.1, accent.2, 0.07));
+                let halo = D2D1_ROUNDED_RECT {
+                    rect: rect(
+                        cell_l - 1.5,
+                        days_top + 1.0,
+                        cell_l + cell_w + 1.5,
+                        days_top + days_h + 4.0,
+                    ),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                ctx.FillRoundedRectangle(&halo, brush);
+                set_color(brush, &rgba(accent.0, accent.1, accent.2, 0.30));
+                let bg = D2D1_ROUNDED_RECT {
+                    rect: cell,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                ctx.FillRoundedRectangle(&bg, brush);
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 1.0));
+                draw_text(ctx, brush, &day.day.to_string(), &self.fmt_today, cell);
+            } else {
+                let mut color = if day.in_month {
+                    rgba(0xef, 0xfa, 0xf3, 1.0)
+                } else {
+                    rgba(0xff, 0xff, 0xff, 0.34)
+                };
+                if i == 0 || i == 6 {
+                    color.a *= 0.7;
+                }
+                set_color(brush, &color);
+                draw_text(ctx, brush, &day.day.to_string(), &self.fmt_day, cell);
+            }
+        }
+
+        let rule_top = days_top + days_h + 12.0;
+        set_color(brush, &c_rule());
+        ctx.FillRectangle(&rect(content_l, rule_top, content_r, rule_top + 2.5), brush);
+
+        // Empty agenda paragraph: top-aligned under the rule, ellipsized.
+        set_color(brush, &rgba(0xff, 0xff, 0xff, 0.64));
+        self.draw_text_ellipsis(
+            ctx,
+            brush,
+            &clock.agenda,
+            &self.fmt_agenda,
+            content_l,
+            rule_top + 2.5,
+            content_w,
+            14.5,
+        );
+
+        // Right weather column stays blank until the BMKG service is ported.
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_text_ellipsis(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        text: &str,
+        format: &IDWriteTextFormat,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, width, height) else {
+            return;
+        };
+        if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(format) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = layout.SetTrimming(&trimming, &sign);
+        }
+        ctx.DrawTextLayout(
+            Vector2::new(left, top),
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
+fn c_black() -> D2D1_COLOR_F {
+    rgba(0, 0, 0, 1.0)
+}
+fn c_ghost() -> D2D1_COLOR_F {
+    rgba(0xef, 0xfa, 0xf3, 1.0)
+}
+fn c_muted() -> D2D1_COLOR_F {
+    rgba(0xe2, 0xf4, 0xea, 0.46)
+}
+fn c_rule() -> D2D1_COLOR_F {
+    rgba(255, 255, 255, 0.4)
 }
 
-/// Simple moss battery glyph: 14px wide, fill proportional to charge.
-fn draw_battery_icon(
-    ctx: &ID2D1DeviceContext,
-    brush: &ID2D1SolidColorBrush,
-    x: f32,
-    cy: f32,
-    pct: u32,
-) {
-    let w = 13.0;
-    let h = 8.0;
-    let top = cy - h / 2.0;
-    unsafe {
-        let body = D2D1_ROUNDED_RECT {
-            rect: rect(x, top, x + w, top + h),
-            radiusX: 2.0,
-            radiusY: 2.0,
-        };
-        ctx.FillRoundedRectangle(&body, brush);
-        // Terminal nub.
-        let nub = D2D1_ROUNDED_RECT {
-            rect: rect(x + w + 1.0, cy - 2.0, x + w + 2.0, cy + 2.0),
-            radiusX: 0.6,
-            radiusY: 0.6,
-        };
-        ctx.FillRoundedRectangle(&nub, brush);
-
-        // Hollow the body by painting the shell colour inside.
-        let inner = D2D1_ROUNDED_RECT {
-            rect: rect(x + 1.4, top + 1.4, x + w - 1.4, top + h - 1.4),
-            radiusX: 1.0,
-            radiusY: 1.0,
-        };
-        let shell = c_shell();
-        set_color(brush, &shell);
-        ctx.FillRoundedRectangle(&inner, brush);
-
-        // Fill level.
-        let frac = (pct.min(100) as f32) / 100.0;
-        if frac > 0.0 {
-            let max_w = w - 2.8 - 1.0;
-            let fill = D2D1_ROUNDED_RECT {
-                rect: rect(
-                    x + 1.4,
-                    top + 1.4,
-                    x + 1.4 + (max_w * frac).max(0.8),
-                    top + h - 1.4,
-                ),
-                radiusX: 0.6,
-                radiusY: 0.6,
-            };
-            let moss = c_moss();
-            set_color(brush, &moss);
-            ctx.FillRoundedRectangle(&fill, brush);
+/// Radial notch tint at the bottom centre (legacy charging / battery states).
+fn notch_tint(charging: bool, pct: Option<u32>) -> D2D1_COLOR_F {
+    if charging {
+        rgba(0x16, 0x4f, 0x78, 1.0)
+    } else {
+        match pct {
+            Some(p) if p <= 15 => rgba(0x76, 0x1b, 0x1b, 1.0),
+            Some(p) if p <= 20 => rgba(0x75, 0x43, 0x13, 1.0),
+            _ => rgba(0x22, 0x6f, 0x36, 1.0),
         }
     }
+}
+
+/// `--eye-accent`: today cell background and calendar accent.
+fn accent_color(charging: bool, pct: Option<u32>) -> D2D1_COLOR_F {
+    if charging {
+        rgba(0x8f, 0xd0, 0xe8, 1.0)
+    } else {
+        match pct {
+            Some(p) if p <= 15 => rgba(0xff, 0x4d, 0x4d, 1.0),
+            Some(p) if p <= 20 => rgba(0xff, 0x9f, 0x00, 1.0),
+            _ => rgba(0x42, 0xc7, 0x63, 1.0),
+        }
+    }
+}
+
+/// Returns (top colour, bottom colour, glow colour) for the eye gradient.
+fn eye_colors(charging: bool, pct: Option<u32>) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+    let white = (0xff, 0xff, 0xff);
+    if charging {
+        return (white, (0x8f, 0xd0, 0xe8), (0x8f, 0xd0, 0xe8));
+    }
+    match pct {
+        Some(p) if p <= 15 => (white, (0xff, 0x4d, 0x4d), (0xff, 0x4d, 0x4d)),
+        Some(p) if p <= 20 => (white, (0xff, 0x9f, 0x00), (0xff, 0x9f, 0x00)),
+        _ => ((0xe3, 0xff, 0xe6), (0x42, 0xc7, 0x63), (0x42, 0xc7, 0x63)),
+    }
+}
+
+fn polygon_path(factory: &ID2D1Factory, pts: &[(f32, f32)]) -> Result<ID2D1Geometry> {
+    let geometry1 = unsafe { factory.CreatePathGeometry() }?;
+    let sink: ID2D1GeometrySink = unsafe { geometry1.Open() }?;
+    if let Some(first) = pts.first() {
+        unsafe {
+            sink.BeginFigure(Vector2::new(first.0, first.1), D2D1_FIGURE_BEGIN_FILLED);
+            for p in pts.iter().skip(1) {
+                sink.AddLine(Vector2::new(p.0, p.1));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+    }
+    let geometry: ID2D1Geometry = geometry1.cast()?;
+    Ok(geometry)
 }
