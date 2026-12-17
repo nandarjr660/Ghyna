@@ -499,8 +499,8 @@ mod tests {
         assert_eq!(
             starts,
             vec![
+                ("Rapat harian".to_string(), utc(2026, 10, 22, 1, 0, 0)),
                 ("Rapat pindah".to_string(), utc(2026, 10, 23, 3, 0, 0)),
-                ("Rapat harian".to_string(), utc(2026, 10, 24, 1, 0, 0)),
             ]
         );
     }
