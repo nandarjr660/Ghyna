@@ -10,5 +10,6 @@ pub mod media;
 pub mod paths;
 pub mod peek;
 pub mod settings;
+pub mod shortcuts;
 pub mod store;
 pub mod weather;

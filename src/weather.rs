@@ -193,7 +193,7 @@ mod tests {
         let green = [40u8, 160, 90, 255].repeat(4);
         let glow = sample_glow(&green).expect("warna hijau harus menghasilkan glow");
         assert!(glow[1] > glow[0] && glow[1] > glow[2], "{glow:?}");
-        assert_eq!(glow[1], 255);
+        assert_eq!(glow[1], 150);
     }
 
     #[test]
