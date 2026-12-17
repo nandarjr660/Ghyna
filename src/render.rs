@@ -1136,6 +1136,7 @@ impl Renderer {
             &rect(pcx - 26.0, rule_top, pcx + 26.0, rule_top + rule_h),
             brush,
         );
+        set_color(brush, &c_ghost());
         draw_text(
             ctx,
             brush,
