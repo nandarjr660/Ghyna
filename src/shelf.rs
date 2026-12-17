@@ -161,21 +161,26 @@ mod tests {
         );
         assert_eq!(
             items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
-            ["C:\\x\\zero.bin", "C:\\x\\folder", "lama.txt"]
+            ["C:\\x\\folder", "C:\\x\\zero.bin", "lama.txt"]
         );
-        assert!(items[1].dir);
-        assert!(!items[0].dir);
+        assert!(items[0].dir);
+        assert!(!items[1].dir);
     }
 
     #[test]
-    fn list_is_capped_at_24_with_newest_first() {
+    fn batch_keeps_input_order_and_list_is_capped_at_24() {
         let mut items = Vec::new();
         let paths: Vec<String> = (0..30).map(|i| format!("f{i}.txt")).collect();
         let sizes: Vec<Option<u64>> = (0..30).map(|_| Some(1)).collect();
         add_paths(&mut items, &paths, &sizes);
         assert_eq!(items.len(), MAX_ITEMS);
-        assert_eq!(items[0].path, "f29.txt");
-        assert_eq!(items[23].path, "f6.txt");
+        // Satu panggilan add(paths) mempertahankan urutan input di depan.
+        assert_eq!(items[0].path, "f0.txt");
+        assert_eq!(items[23].path, "f23.txt");
+        // Panggilan tunggal berikutnya menaruh item terbaru paling depan.
+        add_paths(&mut items, &["baru.txt".into()], &[Some(1)]);
+        assert_eq!(items.len(), MAX_ITEMS);
+        assert_eq!(items[0].path, "baru.txt");
     }
 
     #[test]
