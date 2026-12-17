@@ -39,6 +39,7 @@ windows = { version = "0.101", features = [
     "UI_Notifications_Management",
     "ApplicationModel",
     "Web_Http",
+    "Web_Http_Headers",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
