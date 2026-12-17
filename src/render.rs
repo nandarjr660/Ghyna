@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
-    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_CUSTOM,
+    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -724,8 +724,8 @@ impl Renderer {
             let stop_collection = ctx
                 .CreateGradientStopCollection(
                     &stops,
-                    D2D1_COLOR_SPACE_CUSTOM,
-                    D2D1_COLOR_SPACE_CUSTOM,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
                     D2D1_BUFFER_PRECISION_8BPC_UNORM,
                     D2D1_EXTEND_MODE_CLAMP,
                     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
@@ -910,8 +910,8 @@ impl Renderer {
                 ];
                 let coll = ctx.CreateGradientStopCollection(
                     &starts,
-                    D2D1_COLOR_SPACE_CUSTOM,
-                    D2D1_COLOR_SPACE_CUSTOM,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
                     D2D1_BUFFER_PRECISION_8BPC_UNORM,
                     D2D1_EXTEND_MODE_CLAMP,
                     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
@@ -988,8 +988,8 @@ impl Renderer {
             ];
             let coll = ctx.CreateGradientStopCollection(
                 &starts,
-                D2D1_COLOR_SPACE_CUSTOM,
-                D2D1_COLOR_SPACE_CUSTOM,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
                 D2D1_BUFFER_PRECISION_8BPC_UNORM,
                 D2D1_EXTEND_MODE_CLAMP,
                 D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
