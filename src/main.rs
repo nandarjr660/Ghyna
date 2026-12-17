@@ -573,6 +573,13 @@ impl App {
                 None => weather::locate().unwrap_or((-6.2088, 106.8456)),
             };
             let result = weather::fetch_weather(lat, lon, chrono::Local::now().naive_local());
+            log_line(&format!(
+                "weather fetch ({lat:.4},{lon:.4}) -> {}",
+                match &result {
+                    Some(w) => format!("ok {}\u{b0}C {}", w.temp, w.icon),
+                    None => "none".to_string(),
+                }
+            ));
             let _ = tx.send(result);
         });
     }

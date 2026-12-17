@@ -283,6 +283,22 @@ pub fn places_from_json(json: &str) -> Vec<Place> {
 fn fetch_text(url: &str) -> Option<String> {
     let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
     let client = HttpClient::new().ok()?;
+    // BMKG sits behind Cloudflare and answers 403 to requests without a
+    // browser-like set of headers (the old WebView2 fetch sent these).
+    if let Ok(headers) = client.DefaultRequestHeaders() {
+        for (name, value) in [
+            (
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+            ("Accept", "application/json, text/plain, */*"),
+            ("Accept-Language", "id-ID,id;q=0.9,en;q=0.8"),
+            ("Referer", "https://www.bmkg.go.id/"),
+        ] {
+            let _ = headers
+                .TryAppendWithoutValidation(&HSTRING::from(name), &HSTRING::from(value));
+        }
+    }
     let operation = client.GetStringAsync(&uri).ok()?;
     let body = operation.join().ok()?;
     Some(body.to_string_lossy())
