@@ -1399,9 +1399,9 @@ impl Renderer {
         // Legacy placeholders when weather has not arrived yet.
         let (icon, temp, description, location) = match &clock.weather {
             Some(w) => (
-                w.icon.as_str(),
+                w.icon.clone(),
                 format!("{}°C", w.temp),
-                w.description.as_str(),
+                w.description.clone(),
                 strip_rawalumbu(&w.location),
             ),
             None => (
@@ -1426,7 +1426,7 @@ impl Renderer {
         draw_emoji(
             ctx,
             brush,
-            icon,
+            &icon,
             &self.fmt_weather_sun,
             rect(left, y, right, y + icon_h),
         );
