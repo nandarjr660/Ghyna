@@ -6,36 +6,84 @@ rust-version = "1.80"
 description = "Ghyna Rust - native Windows notch"
 publish = false
 
+[lib]
+name = "ghyna_rust"
+path = "src/lib.rs"
+
 [[bin]]
 name = "GhynaRust"
 path = "src/main.rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+regex = "1"
+chrono = "0.4"
+chrono-tz = "0.10"
+notify = "8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+winreg = "0.55"
 windows = { version = "0.101", features = [
+    "ApplicationModel_DataTransfer",
+    "Devices_Enumeration",
+    "Devices_Geolocation",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage",
+    "Media_Control",
+    "Networking_Connectivity",
+    "Storage_Streams",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "ApplicationModel",
+    "Web_Http",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
-    "Foundation_Numerics",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
-    "Win32_System_SystemInformation",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Notifications",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Accessibility",
 ] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

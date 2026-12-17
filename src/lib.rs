@@ -1,0 +1,12 @@
+//! GhynaRust — port native Ghyna untuk Windows.
+//!
+//! Modul layanan dan UI native akan ditambahkan bertahap; biner prototipe di
+//! `main.rs` masih berjalan terpisah sampai shell lama selesai diport.
+
+pub mod calendar;
+pub mod island;
+pub mod lyrics;
+pub mod media;
+pub mod paths;
+pub mod settings;
+pub mod store;
