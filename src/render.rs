@@ -269,6 +269,77 @@ fn make_system_format(
     Ok(format)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PageKind {
+    #[default]
+    Todo,
+    Water,
+    Pomodoro,
+    Shelf,
+    Notif,
+}
+
+#[derive(Clone, Default)]
+pub struct TodoRow {
+    pub text: String,
+    pub time: String,
+    pub done: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct WaterCard {
+    pub today_ml: u32,
+    pub goal_ml: u32,
+    pub glass_ml: u32,
+    pub pct: u32,
+    pub enabled: bool,
+    pub status: String,
+    pub hours: Vec<(u32, u32)>,
+    pub current_hour: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct PomoCard {
+    pub break_phase: bool,
+    pub running: bool,
+    pub time: String,
+    pub progress: f32,
+}
+
+#[derive(Clone, Default)]
+pub struct ShelfCard {
+    pub name: String,
+    pub dir: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ClipRow {
+    pub preview: String,
+    pub image: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct NotifRow {
+    pub app: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Default)]
+pub struct PageScene {
+    pub kind: PageKind,
+    pub index: usize,
+    pub count: usize,
+    pub tasks: Vec<TodoRow>,
+    pub agenda: Vec<(String, String)>,
+    pub water: WaterCard,
+    pub pomo: PomoCard,
+    pub shelf: Vec<ShelfCard>,
+    pub clips: Vec<ClipRow>,
+    pub shelf_tab: u8,
+    pub notifs: Vec<NotifRow>,
+}
+
 pub struct RestScene {
     pub time: String,
     pub pct: Option<u32>,
@@ -308,6 +379,7 @@ pub struct ClockScene {
 pub enum Scene {
     Rest(RestScene),
     Clock(ClockScene),
+    Page(PageScene),
 }
 
 pub struct Renderer {
@@ -851,6 +923,7 @@ impl Renderer {
                 let (charging, pct) = match scene {
                     Scene::Rest(rest) => (rest.charging, rest.pct),
                     Scene::Clock(clock) => (clock.charging, clock.pct),
+                    Scene::Page(_) => (false, None),
                 };
                 let top = notch_tint(charging, pct);
                 let stops = [
@@ -901,6 +974,7 @@ impl Renderer {
                 match scene {
                     Scene::Rest(rest) => self.draw_rest(&ctx, &brush, rest)?,
                     Scene::Clock(clock) => self.draw_clock(&ctx, &brush, clock)?,
+                    Scene::Page(page) => self.draw_page(&ctx, &brush, page)?,
                 }
                 Ok(())
             })();
@@ -929,6 +1003,354 @@ impl Renderer {
                 log_line(&format!("Commit error: {error}"));
                 error
             })?;
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_page(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        page: &PageScene,
+    ) -> Result<()> {
+        let e = self.size.ear;
+        let body_w = self.size.body_w;
+        let x0 = e + 18.0;
+        let x1 = e + body_w - 18.0;
+
+        // Shared legacy chrome: arrows, dots, and 400px panel.
+        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+        if page.index > 0 {
+            draw_text(
+                ctx,
+                brush,
+                "‹",
+                &self.fmt_month,
+                rect(e + 4.0, 52.0, e + 18.0, 82.0),
+            );
+        }
+        if page.index + 1 < page.count {
+            draw_text(
+                ctx,
+                brush,
+                "›",
+                &self.fmt_month,
+                rect(x1 + 2.0, 52.0, x1 + 16.0, 82.0),
+            );
+        }
+        let dot_gap = 9.0;
+        let dots_w = (page.count as f32 - 1.0).max(0.0) * dot_gap;
+        let dot_x = e + body_w / 2.0 - dots_w / 2.0;
+        for i in 0..page.count {
+            let active = i == page.index;
+            let mut color = rgba(0xef, 0xfa, 0xf3, if active { 0.92 } else { 0.28 });
+            set_color(brush, &color);
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(dot_x + i as f32 * dot_gap, 124.0),
+                    radiusX: if active { 2.2 } else { 1.4 },
+                    radiusY: if active { 2.2 } else { 1.4 },
+                },
+                brush,
+            );
+        }
+
+        let (title, accent) = match page.kind {
+            PageKind::Todo => ("Tugas", rgba(0x69, 0xd3, 0x8a, 1.0)),
+            PageKind::Water => ("Air", rgba(0x72, 0xc8, 0xe5, 1.0)),
+            PageKind::Pomodoro => ("Mode Fokus", rgba(0xff, 0xb3, 0x76, 1.0)),
+            PageKind::Shelf => ("Shelf", rgba(0xb6, 0xd8, 0x9a, 1.0)),
+            PageKind::Notif => ("Notifikasi", rgba(0xd9, 0xc5, 0xff, 1.0)),
+        };
+        set_color(brush, &c_ghost());
+        draw_text(
+            ctx,
+            brush,
+            title,
+            &self.fmt_month,
+            rect(x0, 8.0, x0 + 140.0, 26.0),
+        );
+
+        match page.kind {
+            PageKind::Todo => {
+                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.46));
+                draw_text(
+                    ctx,
+                    brush,
+                    "+",
+                    &self.fmt_month,
+                    rect(x1 - 20.0, 8.0, x1, 26.0),
+                );
+                set_color(brush, &c_rule());
+                ctx.FillRectangle(&rect(x0, 31.0, x1, 32.0), brush);
+                if page.tasks.is_empty() {
+                    set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.52));
+                    draw_text(
+                        ctx,
+                        brush,
+                        "Tidak ada tugas",
+                        &self.fmt_agenda,
+                        rect(x0, 42.0, x1, 62.0),
+                    );
+                } else {
+                    for (i, task) in page.tasks.iter().take(3).enumerate() {
+                        let y = 36.0 + i as f32 * 28.0;
+                        set_color(
+                            brush,
+                            &rgba(0xef, 0xfa, 0xf3, if task.done { 0.38 } else { 0.86 }),
+                        );
+                        ctx.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(x0 + 7.0, y + 10.0),
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            brush,
+                            1.0,
+                            None,
+                        );
+                        if task.done {
+                            ctx.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2::new(x0 + 7.0, y + 10.0),
+                                    radiusX: 3.2,
+                                    radiusY: 3.2,
+                                },
+                                brush,
+                            );
+                        }
+                        draw_text(
+                            ctx,
+                            brush,
+                            &task.text,
+                            &self.fmt_agenda,
+                            rect(x0 + 18.0, y, x1 - 44.0, y + 20.0),
+                        );
+                        if !task.time.is_empty() {
+                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.48));
+                            draw_text(
+                                ctx,
+                                brush,
+                                &task.time,
+                                &self.fmt_agenda,
+                                rect(x1 - 42.0, y, x1, y + 20.0),
+                            );
+                        }
+                    }
+                }
+            }
+            PageKind::Water => {
+                set_color(brush, &c_ghost());
+                draw_text(
+                    ctx,
+                    brush,
+                    &format!("{} / {} ml", page.water.today_ml, page.water.goal_ml),
+                    &self.fmt_weather_temp,
+                    rect(x0, 34.0, x0 + 180.0, 58.0),
+                );
+                set_color(brush, &accent);
+                ctx.FillRectangle(
+                    &rect(
+                        x0,
+                        61.0,
+                        x0 + 180.0 * page.water.pct.min(100) as f32 / 100.0,
+                        63.5,
+                    ),
+                    brush,
+                );
+                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.30));
+                ctx.FillRectangle(&rect(x0, 61.0, x0 + 180.0, 63.5), brush);
+                set_color(brush, &c_ghost());
+                draw_text(
+                    ctx,
+                    brush,
+                    &format!("+{} ml  Minum", page.water.glass_ml),
+                    &self.fmt_agenda,
+                    rect(x1 - 98.0, 36.0, x1, 62.0),
+                );
+                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.42));
+                draw_text(
+                    ctx,
+                    brush,
+                    &page.water.status,
+                    &self.fmt_agenda,
+                    rect(x0, 68.0, x1, 86.0),
+                );
+                let bar_w = (x1 - x0 - 12.0) / page.water.hours.len().max(1) as f32;
+                let max = page
+                    .water
+                    .hours
+                    .iter()
+                    .map(|(_, ml)| *ml)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                for (i, (hour, ml)) in page.water.hours.iter().enumerate() {
+                    let bx = x0 + i as f32 * bar_w;
+                    let bh = 22.0 * (*ml as f32 / max);
+                    let mut c = if *hour == page.water.current_hour {
+                        accent
+                    } else {
+                        rgba(0xef, 0xfa, 0xf3, 0.20)
+                    };
+                    set_color(brush, &c);
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(bx, 116.0 - bh, bx + (bar_w - 3.0).max(2.0), 116.0),
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+            PageKind::Pomodoro => {
+                set_color(brush, &accent);
+                let phase = if page.pomo.break_phase {
+                    "Istirahat"
+                } else {
+                    "Fokus"
+                };
+                draw_text(
+                    ctx,
+                    brush,
+                    phase,
+                    &self.fmt_agenda,
+                    rect(x0, 34.0, x0 + 130.0, 52.0),
+                );
+                set_color(brush, &c_ghost());
+                draw_text(
+                    ctx,
+                    brush,
+                    &page.pomo.time,
+                    &self.fmt_clock_time,
+                    rect(x0 + 10.0, 46.0, x0 + 180.0, 96.0),
+                );
+                set_color(brush, &c_rule());
+                ctx.FillRectangle(&rect(x0, 101.0, x1, 103.5), brush);
+                set_color(brush, &accent);
+                ctx.FillRectangle(
+                    &rect(x0, 101.0, x0 + (x1 - x0) * page.pomo.progress, 103.5),
+                    brush,
+                );
+                let action = if page.pomo.running { "Jeda" } else { "Mulai" };
+                set_color(brush, &c_ghost());
+                draw_text(
+                    ctx,
+                    brush,
+                    action,
+                    &self.fmt_agenda,
+                    rect(x1 - 62.0, 54.0, x1, 72.0),
+                );
+                draw_text(
+                    ctx,
+                    brush,
+                    "Ulang",
+                    &self.fmt_agenda,
+                    rect(x1 - 62.0, 76.0, x1, 94.0),
+                );
+            }
+            PageKind::Shelf => {
+                let tabs = ["Shelf", "Clipboard"];
+                for (i, tab) in tabs.iter().enumerate() {
+                    set_color(
+                        brush,
+                        if i as u8 == page.shelf_tab {
+                            &accent
+                        } else {
+                            &rgba(0xef, 0xfa, 0xf3, 0.44)
+                        },
+                    );
+                    draw_text(
+                        ctx,
+                        brush,
+                        tab,
+                        &self.fmt_agenda,
+                        rect(
+                            x0 + i as f32 * 82.0,
+                            31.0,
+                            x0 + i as f32 * 82.0 + 70.0,
+                            49.0,
+                        ),
+                    );
+                }
+                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+                if page.shelf_tab == 0 {
+                    if page.shelf.is_empty() {
+                        draw_text(
+                            ctx,
+                            brush,
+                            "Shelf kosong",
+                            &self.fmt_agenda,
+                            rect(x0, 58.0, x1, 78.0),
+                        );
+                    } else {
+                        for (i, item) in page.shelf.iter().take(4).enumerate() {
+                            let col = i % 2;
+                            let row = i / 2;
+                            let cx = x0 + col as f32 * 170.0;
+                            let cy = 58.0 + row as f32 * 30.0;
+                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+                            draw_text(
+                                ctx,
+                                brush,
+                                &item.name,
+                                &self.fmt_agenda,
+                                rect(cx, cy, cx + 155.0, cy + 20.0),
+                            );
+                        }
+                    }
+                } else if page.clips.is_empty() {
+                    draw_text(
+                        ctx,
+                        brush,
+                        "Tidak ada riwayat clipboard",
+                        &self.fmt_agenda,
+                        rect(x0, 58.0, x1, 78.0),
+                    );
+                } else {
+                    for (i, clip) in page.clips.iter().take(3).enumerate() {
+                        let y = 58.0 + i as f32 * 28.0;
+                        draw_text(
+                            ctx,
+                            brush,
+                            if clip.image { "Gambar" } else { &clip.preview },
+                            &self.fmt_agenda,
+                            rect(x0, y, x1 - 30.0, y + 20.0),
+                        );
+                    }
+                }
+            }
+            PageKind::Notif => {
+                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+                if page.notifs.is_empty() {
+                    draw_text(
+                        ctx,
+                        brush,
+                        "Tidak ada notifikasi",
+                        &self.fmt_agenda,
+                        rect(x0, 52.0, x1, 72.0),
+                    );
+                } else {
+                    for (i, notif) in page.notifs.iter().take(3).enumerate() {
+                        let y = 38.0 + i as f32 * 28.0;
+                        draw_text(
+                            ctx,
+                            brush,
+                            &notif.title,
+                            &self.fmt_agenda,
+                            rect(x0, y, x1 - 90.0, y + 18.0),
+                        );
+                        draw_text(
+                            ctx,
+                            brush,
+                            &notif.body,
+                            &self.fmt_agenda,
+                            rect(x0 + 100.0, y, x1, y + 18.0),
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

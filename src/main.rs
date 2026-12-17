@@ -13,12 +13,22 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{Datelike, Duration as ChronoDuration, Local};
+use chrono::{Datelike, Duration as ChronoDuration, Local, Timelike};
 use geometry::NotchSize;
+use ghyna_rust::clipboard::ClipboardHistory;
 use ghyna_rust::media::{self, MediaCommand, NowPlaying};
-use ghyna_rust::settings;
+use ghyna_rust::paths::data_dir;
+use ghyna_rust::pomodoro::{Phase, Pomodoro};
+use ghyna_rust::settings::{self, Settings};
+use ghyna_rust::shelf::{self, ShelfItem};
+use ghyna_rust::store;
+use ghyna_rust::todo::{self, Task};
+use ghyna_rust::water::{self, Drink};
 use ghyna_rust::weather::{self, Weather};
-use render::{log_line, ClockScene, DayCell, Renderer, RestKind, RestScene, Scene};
+use render::{
+    log_line, ClipRow, ClockScene, DayCell, NotifRow, PageKind, PageScene, PomoCard, Renderer,
+    RestKind, RestScene, Scene, ShelfCard, TodoRow, WaterCard,
+};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -47,6 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_ID: usize = 1;
 const HOTKEY_QUIT: i32 = 1;
 const HOTKEY_PANEL: i32 = 2;
+const HOTKEY_PAGE_LEFT: i32 = 3;
+const HOTKEY_PAGE_RIGHT: i32 = 4;
 const DOUBLE_CLICK_NONE: u32 = 0; // documentation only; avoids magic numbers below
 
 const DAYS_ID: [&str; 7] = [
@@ -114,6 +126,15 @@ struct App {
     media_rx: Option<Receiver<Option<NowPlaying>>>,
     media_tx: Option<Sender<MediaCommand>>,
 
+    page_index: usize,
+    settings: Settings,
+    tasks: Vec<Task>,
+    water_log: Vec<Drink>,
+    pomodoro: Pomodoro,
+    shelf: Vec<ShelfItem>,
+    clips: ClipboardHistory,
+    shelf_tab: u8,
+
     dirty: bool,
 }
 
@@ -133,6 +154,24 @@ impl App {
             .unwrap_or(0x9E37_79B9)
             | 1;
         let rng = seed ^ 0x9E37_79B9;
+
+        let settings = settings::load();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let raw_tasks: Vec<Task> = store::load_data("todo")
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let tasks = todo::load_tasks(raw_tasks, now_ms);
+        let water_log: Vec<Drink> = store::load_data("water")
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let mut pomodoro = Pomodoro::new();
+        pomodoro.configure(settings.focus_minutes, settings.break_minutes);
+        let shelf = shelf::load_from(&data_dir());
 
         let mut app = Self {
             hwnd,
@@ -179,6 +218,14 @@ impl App {
             media: None,
             media_rx: None,
             media_tx: None,
+            page_index: 0,
+            settings,
+            tasks,
+            water_log,
+            pomodoro,
+            shelf,
+            clips: ClipboardHistory::new(),
+            shelf_tab: 0,
             dirty: true,
         };
         app.refresh_clock();
@@ -187,6 +234,58 @@ impl App {
         app.media_tx = Some(media_tx);
         app.media_rx = Some(media_rx);
         app
+    }
+
+    fn now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    fn page_count(&self) -> usize {
+        1 + 1 // clock + todo
+            + usize::from(self.settings.water_enabled)
+            + 1 // pomodoro
+            + 1 // shelf
+            + usize::from(self.settings.mirror_notifications)
+    }
+
+    fn page_kind(&self, index: usize) -> Option<PageKind> {
+        if index == 0 {
+            return None;
+        }
+        let mut kinds = vec![PageKind::Todo];
+        if self.settings.water_enabled {
+            kinds.push(PageKind::Water);
+        }
+        kinds.push(PageKind::Pomodoro);
+        kinds.push(PageKind::Shelf);
+        if self.settings.mirror_notifications {
+            kinds.push(PageKind::Notif);
+        }
+        kinds.get(index - 1).copied()
+    }
+
+    fn save_tasks(&mut self) {
+        if let Ok(value) = serde_json::to_value(&self.tasks) {
+            let _ = store::save_data("todo", &value);
+        }
+    }
+
+    fn save_water(&mut self) {
+        if let Ok(value) = serde_json::to_value(&self.water_log) {
+            let _ = store::save_data("water", &value);
+        }
+    }
+
+    fn set_page(&mut self, index: usize) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        self.page_index = index.min(count - 1);
+        self.dirty = true;
     }
 
     fn rand_range(&mut self, lo: u64, hi: u64) -> u64 {
@@ -389,6 +488,80 @@ impl App {
         self.last_activity = now;
         if !self.panel_open {
             self.set_panel(true, false);
+            self.dirty = true;
+            return;
+        }
+
+        let lx = self.cursor_logical.0;
+        let ly = self.cursor_logical.1;
+        let e = self.size.ear;
+        let body_right = e + self.size.body_w;
+
+        if lx < e + 18.0 && self.page_index > 0 {
+            self.set_page(self.page_index - 1);
+            return;
+        }
+        if lx > body_right - 18.0 && self.page_index + 1 < self.page_count() {
+            self.set_page(self.page_index + 1);
+            return;
+        }
+
+        let x0 = e + 18.0;
+        let x1 = body_right - 18.0;
+        let now_ms = self.now_ms();
+        match self.page_kind(self.page_index) {
+            Some(PageKind::Todo) => {
+                if ly >= 34.0 && ly < 118.0 {
+                    let row = ((ly - 36.0) / 28.0).floor().max(0.0) as usize;
+                    if let Some(task) = self.tasks.get(row).cloned() {
+                        todo::toggle_task(&mut self.tasks, task.id, now_ms);
+                        self.save_tasks();
+                        self.dirty = true;
+                    }
+                }
+            }
+            Some(PageKind::Water) => {
+                if lx >= x1 - 98.0 && lx <= x1 && ly >= 34.0 && ly <= 64.0 {
+                    water::record_drink(&mut self.water_log, self.settings.glass_ml, now_ms);
+                    self.save_water();
+                    self.dirty = true;
+                }
+            }
+            Some(PageKind::Pomodoro) => {
+                if lx >= x1 - 62.0 && lx <= x1 && ly >= 48.0 && ly <= 72.0 {
+                    if self.pomodoro.running {
+                        self.pomodoro.pause(now_ms);
+                    } else {
+                        self.pomodoro.start(now_ms);
+                    }
+                    self.dirty = true;
+                } else if lx >= x1 - 62.0 && lx <= x1 && ly >= 74.0 && ly <= 96.0 {
+                    self.pomodoro.reset();
+                    self.dirty = true;
+                } else if ly >= 30.0 && ly <= 52.0 {
+                    let phase = if lx < x0 + 80.0 {
+                        Phase::Focus
+                    } else {
+                        Phase::Break
+                    };
+                    self.pomodoro.select(phase);
+                    self.dirty = true;
+                }
+            }
+            Some(PageKind::Shelf) => {
+                if ly >= 31.0 && ly <= 49.0 {
+                    if lx >= x0 && lx < x0 + 82.0 {
+                        self.shelf_tab = 0;
+                    } else if lx >= x0 + 82.0 && lx < x0 + 152.0 {
+                        self.shelf_tab = 1;
+                    }
+                    self.dirty = true;
+                }
+            }
+            Some(PageKind::Notif) => {
+                // Empty notification history; future push-service wiring fills this list.
+            }
+            None => {}
         }
         self.dirty = true;
     }
@@ -403,6 +576,14 @@ impl App {
                 self.set_panel(false, false);
             } else {
                 self.set_panel(true, true);
+            }
+        } else if id == HOTKEY_PAGE_LEFT {
+            if self.panel_open && self.page_index > 0 {
+                self.set_page(self.page_index - 1);
+            }
+        } else if id == HOTKEY_PAGE_RIGHT {
+            if self.panel_open && self.page_index + 1 < self.page_count() {
+                self.set_page(self.page_index + 1);
             }
         }
     }
@@ -433,6 +614,15 @@ impl App {
             self.dirty = true;
             if !self.panel_open {
                 self.resize_to_state();
+            }
+        }
+
+        // Pomodoro advances while the window is open or resting.
+        if self.pomodoro.running {
+            let now_ms = self.now_ms();
+            if self.pomodoro.remaining(now_ms) <= 0.0 {
+                self.pomodoro.finish(now_ms);
+                self.dirty = true;
             }
         }
 
@@ -646,16 +836,104 @@ impl App {
 
     fn build_scene(&self, now: Instant) -> Scene {
         if self.panel_open {
-            Scene::Clock(ClockScene {
-                time: self.time_text.clone(),
-                month: self.month_text.clone(),
-                year: self.year_text.clone(),
-                days: self.week_days,
-                agenda: String::from("Tidak ada tugas atau agenda hari ini"),
-                pct: self.pct,
-                charging: self.charging,
-                weather: self.weather.clone(),
-            })
+            if self.page_index == 0 {
+                let agenda = if self.tasks.is_empty() {
+                    String::from("Tidak ada tugas atau agenda hari ini")
+                } else {
+                    let open = self.tasks.iter().filter(|t| !t.done).count();
+                    format!("{open} tugas menunggu hari ini")
+                };
+                return Scene::Clock(ClockScene {
+                    time: self.time_text.clone(),
+                    month: self.month_text.clone(),
+                    year: self.year_text.clone(),
+                    days: self.week_days,
+                    agenda,
+                    pct: self.pct,
+                    charging: self.charging,
+                    weather: self.weather.clone(),
+                });
+            }
+
+            let kind = self.page_kind(self.page_index).unwrap_or(PageKind::Todo);
+            let now_ms = self.now_ms();
+            let today_ml = water::today_ml(&self.water_log, now_ms);
+            let pct = if self.settings.goal_ml == 0 {
+                0
+            } else {
+                ((today_ml as f64 / self.settings.goal_ml as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32
+            };
+            let hours = water::by_hour(
+                &self.water_log,
+                self.settings.water_from,
+                self.settings.water_to,
+                now_ms,
+            );
+            let remaining = self.pomodoro.remaining(now_ms).ceil() as i64;
+            let pomo_time = format!("{:02}:{:02}", remaining / 60, remaining % 60);
+            let tasks = self
+                .tasks
+                .iter()
+                .take(3)
+                .map(|task| TodoRow {
+                    text: task.text.clone(),
+                    time: task.time.clone(),
+                    done: task.done,
+                })
+                .collect();
+            let shelf = self
+                .shelf
+                .iter()
+                .take(4)
+                .map(|item| ShelfCard {
+                    name: item.name.clone(),
+                    dir: item.dir,
+                })
+                .collect();
+            let clips = self
+                .clips
+                .entries()
+                .into_iter()
+                .take(3)
+                .map(|entry| ClipRow {
+                    preview: entry.preview,
+                    image: entry.kind == "image",
+                })
+                .collect();
+
+            return Scene::Page(PageScene {
+                kind,
+                index: self.page_index,
+                count: self.page_count(),
+                tasks,
+                agenda: Vec::new(),
+                water: WaterCard {
+                    today_ml,
+                    goal_ml: self.settings.goal_ml,
+                    glass_ml: self.settings.glass_ml,
+                    pct,
+                    enabled: self.settings.water_enabled,
+                    status: if self.settings.water_enabled {
+                        "Pengingat air aktif".to_string()
+                    } else {
+                        "Pengingat air nonaktif".to_string()
+                    },
+                    hours,
+                    current_hour: Local::now().hour(),
+                },
+                pomo: PomoCard {
+                    break_phase: self.pomodoro.phase == Phase::Break,
+                    running: self.pomodoro.running,
+                    time: pomo_time,
+                    progress: self.pomodoro.progress(now_ms).clamp(0.0, 1.0) as f32,
+                },
+                shelf,
+                clips,
+                shelf_tab: self.shelf_tab,
+                notifs: Vec::new(),
+            });
         } else {
             let kind = if self.showing_eyes {
                 let sleeping = self.sleeping;
@@ -872,6 +1150,18 @@ fn run() -> Result<()> {
             HOTKEY_PANEL,
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             0x50, // P
+        );
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_PAGE_LEFT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            0x25, // Left
+        );
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_PAGE_RIGHT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            0x27, // Right
         );
         SetTimer(Some(hwnd), TIMER_ID, 33, None);
     }
