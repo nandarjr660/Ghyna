@@ -10,8 +10,9 @@ use windows::Devices::Geolocation::Geolocator;
 use windows::Foundation::TimeSpan;
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +314,14 @@ fn fetch_text(url: &str) -> Option<String> {
         if session.is_null() {
             return None;
         }
+        // Cloudflare on BMKG rejects plain HTTP/1.1 WinHTTP clients with a
+        // challenge; offering HTTP/2 via ALPN lets the request through.
+        let h2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_ne_bytes();
+        let _ = WinHttpSetOption(
+            Some(session as *const std::ffi::c_void),
+            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+            Some(&h2),
+        );
         let _ = WinHttpSetTimeouts(session, 5_000, 5_000, 5_000, 8_000);
         let connect = WinHttpConnect(session, windows::core::PCWSTR(host_w.as_ptr()), 443, 0);
         if connect.is_null() {
