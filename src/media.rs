@@ -146,10 +146,10 @@ fn current_now_playing(
             // DateTime menghitung 100ns sejak 1601.
             timeline
                 .LastUpdatedTime()
-                .map(|d| (d.universal_time - 116_444_736_000_000_000) as f64 / 10_000.0)
-                .unwrap_or(0.0),
+                .map(|d| (d.universal_time - 116_444_736_000_000_000) / 10_000)
+                .unwrap_or(0),
         ),
-        Err(_) => (0.0, 0.0, 0.0),
+        Err(_) => (0.0, 0.0, 0),
     };
 
     let key = format!("{title}\u{1}{artist}");
