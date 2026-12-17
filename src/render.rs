@@ -1252,13 +1252,14 @@ impl Renderer {
             }
             PageKind::Shelf => {
                 let tabs = ["Shelf", "Clipboard"];
+                let inactive = rgba(0xef, 0xfa, 0xf3, 0.44);
                 for (i, tab) in tabs.iter().enumerate() {
                     set_color(
                         brush,
                         if i as u8 == page.shelf_tab {
                             &accent
                         } else {
-                            &rgba(0xef, 0xfa, 0xf3, 0.44)
+                            &inactive
                         },
                     );
                     draw_text(
