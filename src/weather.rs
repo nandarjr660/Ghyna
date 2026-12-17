@@ -6,10 +6,13 @@
 use chrono::{DateTime, Local, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use windows::core::HSTRING;
 use windows::Devices::Geolocation::Geolocator;
-use windows::Foundation::{TimeSpan, Uri};
-use windows::Web::Http::HttpClient;
+use windows::Foundation::TimeSpan;
+use windows::Win32::Networking::WinHttp::{
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,28 +283,86 @@ pub fn places_from_json(json: &str) -> Vec<Place> {
         .collect()
 }
 
+/// GET `https://host/path` lewat WinHTTP dengan header browser dan batas waktu.
 fn fetch_text(url: &str) -> Option<String> {
-    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
-    let client = HttpClient::new().ok()?;
-    // BMKG sits behind Cloudflare and answers 403 to requests without a
-    // browser-like set of headers (the old WebView2 fetch sent these).
-    if let Ok(headers) = client.DefaultRequestHeaders() {
-        for (name, value) in [
-            (
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
-            ("Accept", "application/json, text/plain, */*"),
-            ("Accept-Language", "id-ID,id;q=0.9,en;q=0.8"),
-            ("Referer", "https://www.bmkg.go.id/"),
-        ] {
-            let _ = headers
-                .TryAppendWithoutValidation(&HSTRING::from(name), &HSTRING::from(value));
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let agent: Vec<u16> = "GhynaRust/1.1\0".encode_utf16().collect();
+    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "GET\0".encode_utf16().collect();
+    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let headers: Vec<u16> = concat!(
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n",
+        "Accept: application/json, text/plain, */*\r\n",
+        "Accept-Language: id-ID,id;q=0.9,en;q=0.8\r\n",
+        "Referer: https://www.bmkg.go.id/\r\n"
+    )
+    .encode_utf16()
+    .collect();
+    unsafe {
+        let session = WinHttpOpen(
+            windows::core::PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return None;
         }
+        let _ = WinHttpSetTimeouts(session, 5_000, 5_000, 5_000, 8_000);
+        let connect = WinHttpConnect(session, windows::core::PCWSTR(host_w.as_ptr()), 443, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+        let request = WinHttpOpenRequest(
+            connect,
+            windows::core::PCWSTR(verb.as_ptr()),
+            windows::core::PCWSTR(path_w.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        let result = (|| -> Option<String> {
+            if request.is_null() {
+                return None;
+            }
+            let _ = WinHttpAddRequestHeaders(request, &headers, WINHTTP_ADDREQ_FLAG_ADD);
+            WinHttpSendRequest(request, None, None, 0, 0, 0).ok()?;
+            WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
+            let mut body = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let mut read = 0u32;
+                WinHttpReadData(
+                    request,
+                    buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                    buffer.len() as u32,
+                    &mut read,
+                )
+                .ok()?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..read as usize]);
+                if body.len() > 4 * 1024 * 1024 {
+                    return None;
+                }
+            }
+            Some(String::from_utf8_lossy(&body).into_owned())
+        })();
+        if !request.is_null() {
+            let _ = WinHttpCloseHandle(request);
+        }
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+        result
     }
-    let operation = client.GetStringAsync(&uri).ok()?;
-    let body = operation.join().ok()?;
-    Some(body.to_string_lossy())
 }
 
 /// Ambil cuaca BMKG (saat ini + prakiraan bila `adm4` tersedia).
