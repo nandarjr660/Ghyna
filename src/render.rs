@@ -1446,7 +1446,7 @@ impl Renderer {
         self.draw_text_ellipsis(
             ctx,
             brush,
-            description,
+            &description,
             &self.fmt_weather_desc,
             left,
             y,
