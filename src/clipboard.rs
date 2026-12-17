@@ -306,7 +306,6 @@ mod tests {
         assert!(h.is_empty());
     }
 
-    #[test]
     fn dib(w: i32, h: i32, px: [u8; 3]) -> Vec<u8> {
         let mut d = Vec::new();
         d.extend_from_slice(&40u32.to_le_bytes());
