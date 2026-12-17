@@ -4,6 +4,7 @@
 //! `main.rs` masih berjalan terpisah sampai shell lama selesai diport.
 
 pub mod calendar;
+pub mod clipboard;
 pub mod island;
 pub mod lyrics;
 pub mod media;
@@ -11,6 +12,7 @@ pub mod paths;
 pub mod peek;
 pub mod pomodoro;
 pub mod settings;
+pub mod shelf;
 pub mod shortcuts;
 pub mod store;
 pub mod todo;
