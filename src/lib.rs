@@ -8,6 +8,7 @@ pub mod island;
 pub mod lyrics;
 pub mod media;
 pub mod paths;
+pub mod peek;
 pub mod settings;
 pub mod store;
 pub mod weather;
