@@ -284,7 +284,7 @@ fn fetch_text(url: &str) -> Option<String> {
     let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
     let client = HttpClient::new().ok()?;
     let operation = client.GetStringAsync(&uri).ok()?;
-    let body = operation.get().ok()?;
+    let body = operation.join().ok()?;
     Some(body.to_string())
 }
 
@@ -332,14 +332,14 @@ pub fn locate() -> Option<(f64, f64)> {
         .ok()?
         .GetGeopositionAsyncWithAgeAndTimeout(
             TimeSpan {
-                Duration: 30 * 60 * second,
+                duration: 30 * 60 * second,
             },
             TimeSpan {
-                Duration: 10 * second,
+                duration: 10 * second,
             },
         )
         .ok()?
-        .get()
+        .join()
         .ok()?;
     let point = position.Coordinate().ok()?.Point().ok()?.Position().ok()?;
     Some((point.Latitude, point.Longitude))
