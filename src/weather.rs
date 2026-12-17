@@ -285,7 +285,7 @@ fn fetch_text(url: &str) -> Option<String> {
     let client = HttpClient::new().ok()?;
     let operation = client.GetStringAsync(&uri).ok()?;
     let body = operation.join().ok()?;
-    Some(body.to_string())
+    Some(body.to_string_lossy())
 }
 
 /// Ambil cuaca BMKG (saat ini + prakiraan bila `adm4` tersedia).
