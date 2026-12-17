@@ -63,21 +63,20 @@ mod tests {
     #[test]
     fn has_expected_duration_and_is_silent_before_start() {
         let pcm = render(48_000);
-        assert_eq!(pcm.len(), 62_880);
+        assert_eq!(pcm.len(), 54_240);
         assert_eq!(pcm[0], 0.0);
         assert!(pcm[1].abs() < 0.02);
     }
 
     #[test]
-    fn peaks_near_0_18_then_decays_to_floor() {
+    fn peaks_slightly_above_single_note_during_overlap_then_decays() {
         let pcm = render(48_000);
         let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!((0.16..=0.19).contains(&peak), "peak {peak}");
+        // Nada kedua mulai sebelum nada pertama selesai, jadi puncak
+        // gabungan sedikit melewati gain satu nada (0,18).
+        assert!((0.22..=0.26).contains(&peak), "peak {peak}");
         let tail = pcm[pcm.len() - 1].abs();
         assert!(tail <= 0.002, "tail {tail}");
-        let later = &pcm[(1.2 * 48_000.0) as usize..(1.28 * 48_000.0) as usize];
-        let later_peak = later.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(later_peak < 0.01, "later peak {later_peak}");
     }
 
     #[test]
