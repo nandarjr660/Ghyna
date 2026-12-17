@@ -154,6 +154,72 @@ impl ClipboardHistory {
     }
 }
 
+/// BMP kecil (tetangga terdekat, sisi terpanjang paling banyak `max` px) dari
+/// DIB 24/32-bit kemasan, plus ukuran aslinya. Format lain dilewati.
+pub fn thumbnail(dib: &[u8], max: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if max == 0 {
+        return None;
+    }
+    let u32_at = |o: usize| {
+        dib.get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let header = u32_at(0)? as usize;
+    let width = i32::from_le_bytes(dib.get(4..8)?.try_into().ok()?);
+    let height = i32::from_le_bytes(dib.get(8..12)?.try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?) as usize;
+    let compression = u32_at(16)?;
+    if width <= 0
+        || height == 0
+        || !(bpp == 24 || bpp == 32)
+        || !(compression == 0 || compression == 3)
+    {
+        return None;
+    }
+    let (w, h) = (width as usize, height.unsigned_abs() as usize);
+    // BI_BITFIELDS dengan header klasik 40 byte membawa 3 mask setelahnya.
+    let masks = if compression == 3 && header == 40 {
+        12
+    } else {
+        0
+    };
+    let pixels = header.checked_add(masks)?;
+    let stride = (w.checked_mul(bpp / 8)?.checked_add(3)?) & !3;
+    if dib.len() < pixels.checked_add(stride.checked_mul(h)?)? {
+        return None;
+    }
+    let scale = (w.max(h) as f64 / max as f64).max(1.0);
+    let tw = ((w as f64 / scale).round() as usize).max(1);
+    let th = ((h as f64 / scale).round() as usize).max(1);
+    let tstride = (tw * 3 + 3) & !3;
+    let mut out = Vec::with_capacity(54 + tstride * th);
+    let file_size = (54 + tstride * th) as u32;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(tw as i32).to_le_bytes());
+    out.extend_from_slice(&(th as i32).to_le_bytes()); // bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    let bottom_up = height > 0;
+    for ty in 0..th {
+        // Baris thumbnail ditulis bottom-up; ambil baris sumber yang cocok.
+        let from_top = th - 1 - ty;
+        let sy_top = (((from_top as f64 + 0.5) * scale) as usize).min(h - 1);
+        let row = if bottom_up { h - 1 - sy_top } else { sy_top };
+        for tx in 0..tw {
+            let sx = (((tx as f64 + 0.5) * scale) as usize).min(w - 1);
+            let o = pixels + row * stride + sx * bpp / 8;
+            out.extend_from_slice(&dib[o..o + 3]);
+        }
+        out.extend(std::iter::repeat(0).take(tstride - tw * 3));
+    }
+    Some((out, w as u32, h as u32))
+}
+
 /// Aturan penolakan clipboard privat versi Windows.
 /// `history_value`: isi format `CanIncludeInClipboardHistory` bila ada.
 pub fn is_private(
@@ -238,6 +304,47 @@ mod tests {
         assert_eq!(h.copy(99), None);
         h.clear();
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn dib(w: i32, h: i32, px: [u8; 3]) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&40u32.to_le_bytes());
+        d.extend_from_slice(&w.to_le_bytes());
+        d.extend_from_slice(&h.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&32u16.to_le_bytes());
+        d.extend_from_slice(&[0; 24]);
+        for _ in 0..(w * h.abs()) {
+            d.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        d
+    }
+
+    #[test]
+    fn thumbnail_keeps_aspect_and_colour() {
+        let (bmp, w, h) = thumbnail(&dib(1280, 720, [10, 20, 30]), 72).unwrap();
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(&bmp[0..2], b"BM");
+        let tw = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
+        let th = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
+        assert_eq!((tw, th), (72, 41));
+        assert_eq!(&bmp[54..57], &[10, 20, 30]);
+        assert_eq!(
+            bmp.len() as u32,
+            u32::from_le_bytes(bmp[2..6].try_into().unwrap())
+        );
+    }
+
+    #[test]
+    fn thumbnail_rejects_unsupported_or_truncated_dib() {
+        let mut d = dib(8, 8, [1, 2, 3]);
+        let mut bpp16 = d.clone();
+        bpp16[14..16].copy_from_slice(&16u16.to_le_bytes());
+        assert!(thumbnail(&bpp16, 32).is_none());
+        d.truncate(d.len() - 1);
+        assert!(thumbnail(&d, 32).is_none());
+        assert!(thumbnail(&dib(8, 8, [1, 2, 3]), 0).is_none());
     }
 
     #[test]

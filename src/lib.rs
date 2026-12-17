@@ -4,6 +4,7 @@
 //! `main.rs` masih berjalan terpisah sampai shell lama selesai diport.
 
 pub mod calendar;
+pub mod chime;
 pub mod clipboard;
 pub mod island;
 pub mod lyrics;
