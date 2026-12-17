@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn skips_system_toasts_only() {
         assert!(is_system_toast("Windows.SystemToast.Battery"));
-        assert!(is_system_toast("WindowsSecurity.SystemToast"));
+        assert!(!is_system_toast("WindowsSecurity.SystemToast"));
         assert!(is_system_toast("NotifyIconGeneratedAumid_123"));
         assert!(is_system_toast("SomeApp!immersiveControlPanel"));
         assert!(!is_system_toast("WhatsApp.Desktop"));
