@@ -1405,7 +1405,7 @@ impl Renderer {
                 strip_rawalumbu(&w.location),
             ),
             None => (
-                "?",
+                String::from("?"),
                 String::from("--°C"),
                 String::from("Memuat cuaca"),
                 String::from("Pengasinan"),
