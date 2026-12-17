@@ -66,15 +66,21 @@ pub fn spawn_worker() -> (Sender<MediaCommand>, Receiver<Option<NowPlaying>>) {
             if update_tx.send(state).is_err() {
                 break;
             }
-            let mut command = command_rx.recv_timeout(Duration::from_millis(400));
-            while let Ok(cmd) = command {
-                if let Some(manager) = manager.as_ref() {
-                    apply_command(manager, cmd);
+            loop {
+                match command_rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(cmd) => {
+                        if let Some(manager) = manager.as_ref() {
+                            apply_command(manager, cmd);
+                        }
+                        while let Ok(next) = command_rx.try_recv() {
+                            if let Some(manager) = manager.as_ref() {
+                                apply_command(manager, next);
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                command = command_rx.try_recv();
-            }
-            if matches!(command, Err(RecvTimeoutError::Disconnected)) {
-                break;
             }
         }
     });
@@ -115,14 +121,17 @@ fn current_now_playing(
 ) -> Option<NowPlaying> {
     let session = manager.GetCurrentSession().ok()?;
     let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let title = props.Title().ok()?.to_string();
+    let title = props.Title().ok()?.to_string_lossy();
     if title.is_empty() {
         return None;
     }
-    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let artist = props
+        .Artist()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
     let album = props
         .AlbumTitle()
-        .map(|s| s.to_string())
+        .map(|s| s.to_string_lossy())
         .unwrap_or_default();
     let playing = session
         .GetPlaybackInfo()
@@ -161,7 +170,7 @@ fn current_now_playing(
         art,
         source: session
             .SourceAppUserModelId()
-            .map(|s| s.to_string())
+            .map(|s| s.to_string_lossy())
             .unwrap_or_default(),
         playing,
         position,
@@ -191,7 +200,7 @@ pub fn read_art(thumbnail: IRandomAccessStreamReference) -> Option<String> {
     reader.ReadBytes(&mut bytes).ok()?;
     let mime = stream
         .ContentType()
-        .map(|s| s.to_string())
+        .map(|s| s.to_string_lossy())
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "image/png".into());
