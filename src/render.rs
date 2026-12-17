@@ -52,6 +52,29 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 const FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces.ttf");
 const HANKEN: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
 
+/// Appends a diagnostic line to `%LOCALAPPDATA%\GhynaRust\ghyna.log`.
+pub fn log_line(msg: &str) {
+    use std::io::Write as _;
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("GhynaRust");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("ghyna.log"))
+    {
+        let _ = writeln!(file, "[{stamp}] {msg}");
+    }
+}
+
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: r as f32 / 255.0,
@@ -661,6 +684,22 @@ impl Renderer {
                 .surface
                 .BeginDraw(None, &mut offset)
                 .map_err(|e| windows::core::Error::new(e.code(), format!("BeginDraw: {e}")))?;
+            let desc = dxgi_surface.GetDesc().unwrap_or_default();
+            log_line(&format!(
+                "frame offset=({},{}) surface={}x{} format={} outer={} height={} dpi={} scene={}",
+                offset.x,
+                offset.y,
+                desc.Width,
+                desc.Height,
+                desc.Format.0,
+                self.size.outer_w(),
+                self.size.height,
+                self.dpi,
+                match scene {
+                    Scene::Rest(_) => "rest",
+                    Scene::Clock(_) => "clock",
+                }
+            ));
             let ctx: ID2D1DeviceContext = self
                 .d2d
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
@@ -687,83 +726,103 @@ impl Renderer {
             ctx.SetTransform(&Matrix3x2::identity());
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
-            let transparent = c_transparent();
-            ctx.Clear(Some(&transparent as *const D2D1_COLOR_F));
+            let draw_result: Result<()> = (|| {
+                let transparent = c_transparent();
+                ctx.Clear(Some(&transparent as *const D2D1_COLOR_F));
 
-            let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
-                windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
-            })?;
+                let brush = ctx.CreateSolidColorBrush(&c_shell(), None).map_err(|e| {
+                    windows::core::Error::new(e.code(), format!("CreateSolidColorBrush: {e}"))
+                })?;
 
-            // Legacy notch material: opaque silhouette with a radial tint at
-            // the bottom centre fading to black at 82% of the ellipse.
-            let black = c_black();
-            set_color(&brush, &black);
-            ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
+                // Legacy notch material: opaque silhouette with a radial tint at
+                // the bottom centre fading to black at 82% of the ellipse.
+                let black = c_black();
+                set_color(&brush, &black);
+                ctx.FillGeometry(&self.path, &brush, None::<&ID2D1Brush>);
 
-            let w = self.size.outer_w();
-            let h = self.size.height;
-            let (charging, pct) = match scene {
-                Scene::Rest(rest) => (rest.charging, rest.pct),
-                Scene::Clock(clock) => (clock.charging, clock.pct),
-            };
-            let top = notch_tint(charging, pct);
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: top,
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.82,
-                    color: black,
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: black,
-                },
-            ];
-            let stop_collection = ctx
-                .CreateGradientStopCollection(
-                    &stops,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                    D2D1_EXTEND_MODE_CLAMP,
-                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-                )
-                .map_err(|e| {
-                    windows::core::Error::new(
-                        e.code(),
-                        format!("CreateGradientStopCollection: {e}"),
+                let w = self.size.outer_w();
+                let h = self.size.height;
+                let (charging, pct) = match scene {
+                    Scene::Rest(rest) => (rest.charging, rest.pct),
+                    Scene::Clock(clock) => (clock.charging, clock.pct),
+                };
+                let top = notch_tint(charging, pct);
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: top,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.82,
+                        color: black,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: black,
+                    },
+                ];
+                let stop_collection = ctx
+                    .CreateGradientStopCollection(
+                        &stops,
+                        D2D1_COLOR_SPACE_SRGB,
+                        D2D1_COLOR_SPACE_SRGB,
+                        D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                        D2D1_EXTEND_MODE_CLAMP,
+                        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
                     )
-                })?;
-            let radial_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: Vector2::new(w / 2.0, h),
-                gradientOriginOffset: Vector2::new(0.0, 0.0),
-                radiusX: w * 0.60,
-                radiusY: h * 1.35,
-            };
-            let radial = ctx
-                .CreateRadialGradientBrush(&radial_props, None, &stop_collection)
-                .map_err(|e| {
-                    windows::core::Error::new(e.code(), format!("CreateRadialGradientBrush: {e}"))
-                })?;
-            ctx.FillGeometry(&self.path, &radial, None::<&ID2D1Brush>);
+                    .map_err(|e| {
+                        windows::core::Error::new(
+                            e.code(),
+                            format!("CreateGradientStopCollection: {e}"),
+                        )
+                    })?;
+                let radial_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: Vector2::new(w / 2.0, h),
+                    gradientOriginOffset: Vector2::new(0.0, 0.0),
+                    radiusX: w * 0.60,
+                    radiusY: h * 1.35,
+                };
+                let radial = ctx
+                    .CreateRadialGradientBrush(&radial_props, None, &stop_collection)
+                    .map_err(|e| {
+                        windows::core::Error::new(
+                            e.code(),
+                            format!("CreateRadialGradientBrush: {e}"),
+                        )
+                    })?;
+                ctx.FillGeometry(&self.path, &radial, None::<&ID2D1Brush>);
 
-            match scene {
-                Scene::Rest(rest) => self.draw_rest(&ctx, &brush, rest)?,
-                Scene::Clock(clock) => self.draw_clock(&ctx, &brush, clock)?,
-            }
+                match scene {
+                    Scene::Rest(rest) => self.draw_rest(&ctx, &brush, rest)?,
+                    Scene::Clock(clock) => self.draw_clock(&ctx, &brush, clock)?,
+                }
+                Ok(())
+            })();
 
-            ctx.EndDraw(None, None).map_err(|e| {
-                windows::core::Error::new(e.code(), format!("Direct2D EndDraw: {e}"))
-            })?;
+            // Always close the Direct2D and composition frames, even when a
+            // drawing call failed, so the surface never stays locked.
+            let ctx_end = ctx.EndDraw(None, None);
             ctx.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
-            self.surface
-                .EndDraw()
-                .map_err(|e| windows::core::Error::new(e.code(), format!("EndDraw: {e}")))?;
-            self.dcomp
-                .Commit()
-                .map_err(|e| windows::core::Error::new(e.code(), format!("Commit: {e}")))?;
+            let surface_end = self.surface.EndDraw();
+            if let Err(error) = draw_result {
+                log_line(&format!("draw error: {error}"));
+                return Err(error);
+            }
+            ctx_end.map_err(|e| {
+                let error = windows::core::Error::new(e.code(), format!("Direct2D EndDraw: {e}"));
+                log_line(&format!("ctx EndDraw error: {error}"));
+                error
+            })?;
+            surface_end.map_err(|e| {
+                let error = windows::core::Error::new(e.code(), format!("EndDraw: {e}"));
+                log_line(&format!("surface EndDraw error: {error}"));
+                error
+            })?;
+            self.dcomp.Commit().map_err(|e| {
+                let error = windows::core::Error::new(e.code(), format!("Commit: {e}"));
+                log_line(&format!("Commit error: {error}"));
+                error
+            })?;
         }
         Ok(())
     }
