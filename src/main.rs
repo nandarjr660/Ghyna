@@ -116,11 +116,6 @@ impl App {
             Ok(renderer) => (Some(renderer), None),
             Err(error) => (None, Some(error)),
         };
-        log_line(&format!(
-            "App::new renderer_ok={} init_error={:?}",
-            renderer.is_some(),
-            init_error
-        ));
 
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -354,20 +349,6 @@ impl App {
             };
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, pw, ph, flags);
         }
-        log_line(&format!(
-            "layout dpi={} scale={} outer={} height={} pw={} ph={} x={} y={} pts={} win_x={} win_y={}",
-            self.dpi,
-            self.scale,
-            self.size.outer_w(),
-            self.size.height,
-            pw,
-            ph,
-            x,
-            y,
-            gdi_pts.len(),
-            self.win_x,
-            self.win_y
-        ));
         self.dirty = true;
     }
 
@@ -753,18 +734,12 @@ fn run() -> Result<()> {
 
     // Initial layout and first render. Show the (still transparent) window
     // before rendering so the first committed frame is presented by DWM.
-    log_line("run: window created");
     app.resize_to_state();
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     app.tick();
-    log_line(&format!(
-        "run: first tick done render_error={:?}",
-        app.render_error
-    ));
     if let Some(detail) = app.render_error.take() {
-        log_line(&format!("run: startup render failed: {detail}"));
         let message = format!("Ghyna Rust belum dapat menggambar notch.\n\n{detail}");
         let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -793,7 +768,6 @@ fn run() -> Result<()> {
         );
         SetTimer(Some(hwnd), TIMER_ID, 33, None);
     }
-    log_line("run: message loop entering");
 
     let mut msg = MSG::default();
     unsafe {

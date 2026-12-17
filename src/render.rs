@@ -684,22 +684,6 @@ impl Renderer {
                 .surface
                 .BeginDraw(None, &mut offset)
                 .map_err(|e| windows::core::Error::new(e.code(), format!("BeginDraw: {e}")))?;
-            let desc = dxgi_surface.GetDesc().unwrap_or_default();
-            log_line(&format!(
-                "frame offset=({},{}) surface={}x{} format={} outer={} height={} dpi={} scene={}",
-                offset.x,
-                offset.y,
-                desc.Width,
-                desc.Height,
-                desc.Format.0,
-                self.size.outer_w(),
-                self.size.height,
-                self.dpi,
-                match scene {
-                    Scene::Rest(_) => "rest",
-                    Scene::Clock(_) => "clock",
-                }
-            ));
             let ctx: ID2D1DeviceContext = self
                 .d2d
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
@@ -723,7 +707,13 @@ impl Renderer {
                 })?;
             ctx.SetTarget(&bitmap);
             ctx.SetDpi(self.dpi, self.dpi);
-            ctx.SetTransform(&Matrix3x2::identity());
+            // BeginDraw hands back a shared atlas surface; the composition
+            // surface lives at `offset` pixels inside it. Transform is in
+            // DIPs, so divide the pixel offset by the DPI scale.
+            let scale = (self.dpi / 96.0).max(0.1);
+            let tx = offset.x as f32 / scale;
+            let ty = offset.y as f32 / scale;
+            ctx.SetTransform(&Matrix3x2::translation(tx, ty));
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             let draw_result: Result<()> = (|| {
