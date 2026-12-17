@@ -10,7 +10,7 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::settings::{get_settings, Shortcut};
+use crate::settings::{load, Shortcut};
 
 /// Apa yang dilakukan sebuah entri pintasan. Dipisahkan dari eksekusinya agar
 /// pemetaan dapat diuji.
@@ -64,7 +64,7 @@ fn shell_open(target: &str) -> bool {
 }
 
 pub fn run_shortcut(index: usize) -> Result<(), String> {
-    let settings = get_settings();
+    let settings = load();
     let shortcut = settings.shortcuts.get(index).ok_or("Pintasan tidak ada")?;
     match plan(shortcut, downloads_dir()) {
         Plan::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
