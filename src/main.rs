@@ -10,11 +10,12 @@ mod geometry;
 mod render;
 
 use std::ffi::c_void;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use geometry::NotchSize;
+use ghyna_rust::media::{self, MediaCommand, NowPlaying};
 use ghyna_rust::settings;
 use ghyna_rust::weather::{self, Weather};
 use render::{log_line, ClockScene, DayCell, Renderer, RestKind, RestScene, Scene};
@@ -109,6 +110,9 @@ struct App {
     weather: Option<Weather>,
     weather_rx: Option<Receiver<Option<Weather>>>,
     weather_at: Option<Instant>,
+    media: Option<NowPlaying>,
+    media_rx: Option<Receiver<Option<NowPlaying>>>,
+    media_tx: Option<Sender<MediaCommand>>,
 
     dirty: bool,
 }
@@ -172,10 +176,16 @@ impl App {
             weather: None,
             weather_rx: None,
             weather_at: None,
+            media: None,
+            media_rx: None,
+            media_tx: None,
             dirty: true,
         };
         app.refresh_clock();
         app.refresh_power();
+        let (media_tx, media_rx) = media::spawn_worker();
+        app.media_tx = Some(media_tx);
+        app.media_rx = Some(media_rx);
         app
     }
 
@@ -423,6 +433,45 @@ impl App {
             self.dirty = true;
             if !self.panel_open {
                 self.resize_to_state();
+            }
+        }
+
+        // Latest GSMTC state from the background media worker.
+        if let Some(rx) = self.media_rx.as_ref() {
+            let mut latest: Option<Option<NowPlaying>> = None;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(state) => latest = Some(state),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = latest {
+                if result != self.media {
+                    log_line(&format!(
+                        "media changed: {}",
+                        match &result {
+                            Some(m) => format!(
+                                "playing={} title={:?} artist={:?} dur={:.1} art={}",
+                                m.playing,
+                                m.title,
+                                m.artist,
+                                m.duration,
+                                m.art.is_some()
+                            ),
+                            None => "none".to_string(),
+                        }
+                    ));
+                    self.media = result;
+                    self.dirty = true;
+                }
+            }
+            if disconnected {
+                self.media_rx = None;
             }
         }
 
