@@ -10,10 +10,13 @@ mod geometry;
 mod render;
 
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use geometry::NotchSize;
+use ghyna_rust::settings;
+use ghyna_rust::weather::{self, Weather};
 use render::{log_line, ClockScene, DayCell, Renderer, RestKind, RestScene, Scene};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -103,6 +106,9 @@ struct App {
     week_days: [DayCell; 7],
     pct: Option<u32>,
     charging: bool,
+    weather: Option<Weather>,
+    weather_rx: Option<Receiver<Option<Weather>>>,
+    weather_at: Option<Instant>,
 
     dirty: bool,
 }
@@ -163,6 +169,9 @@ impl App {
             }; 7],
             pct: None,
             charging: false,
+            weather: None,
+            weather_rx: None,
+            weather_at: None,
             dirty: true,
         };
         app.refresh_clock();
@@ -417,6 +426,30 @@ impl App {
             }
         }
 
+        // Weather every 30 minutes (chosen city, else Windows location).
+        if let Some(rx) = self.weather_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.weather_rx = None;
+                    if result != self.weather {
+                        self.weather = result;
+                        self.dirty = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.weather_rx = None;
+                }
+            }
+        }
+        let weather_due = self
+            .weather_at
+            .map(|at| now.saturating_duration_since(at) >= Duration::from_secs(30 * 60))
+            .unwrap_or(true);
+        if weather_due && self.weather_rx.is_none() {
+            self.request_weather();
+        }
+
         let moved = self.update_cursor(now);
         let inside = self.cursor_inside;
 
@@ -528,6 +561,22 @@ impl App {
         }
     }
 
+    /// Mulai pengambilan cuaca di thread latar (jaringan tidak memblokir UI).
+    fn request_weather(&mut self) {
+        self.weather_at = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        self.weather_rx = Some(rx);
+        let city = settings::load().weather_city;
+        std::thread::spawn(move || {
+            let (lat, lon) = match city.as_ref() {
+                Some(c) => (c.latitude, c.longitude),
+                None => weather::locate().unwrap_or((-6.2088, 106.8456)),
+            };
+            let result = weather::fetch_weather(lat, lon, chrono::Local::now().naive_local());
+            let _ = tx.send(result);
+        });
+    }
+
     /// Cursor proximity to the eyes: 1 right at the notch, 0 from 250 DIP.
     fn companion_near(&self) -> f32 {
         if !self.cursor_seen {
@@ -549,6 +598,7 @@ impl App {
                 agenda: String::from("Tidak ada tugas atau agenda hari ini"),
                 pct: self.pct,
                 charging: self.charging,
+                weather: self.weather.clone(),
             })
         } else {
             let kind = if self.showing_eyes {
@@ -571,6 +621,7 @@ impl App {
                 time: self.time_text.clone(),
                 pct: self.pct,
                 charging: self.charging,
+                weather: self.weather.clone(),
                 kind,
             })
         }

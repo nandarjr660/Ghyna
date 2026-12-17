@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink,
@@ -48,6 +49,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+
+use ghyna_rust::weather::Weather;
 
 const FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces.ttf");
 const HANKEN: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
@@ -163,6 +166,32 @@ fn draw_text(
     }
 }
 
+/// Like `draw_text`, but lets Direct2D paint colour emoji glyphs (weather icons).
+fn draw_emoji(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    text: &str,
+    format: &IDWriteTextFormat,
+    bounds: D2D_RECT_F,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return;
+    }
+    unsafe {
+        ctx.DrawText(
+            &wide,
+            format,
+            &bounds,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS(
+                D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0,
+            ),
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
 fn build_path(factory: &ID2D1Factory, size: &NotchSize) -> Result<ID2D1Geometry> {
     let geometry1 = unsafe { factory.CreatePathGeometry() }?;
     let sink: ID2D1GeometrySink = unsafe { geometry1.Open() }?;
@@ -245,6 +274,7 @@ pub struct RestScene {
     pub pct: Option<u32>,
     pub charging: bool,
     pub kind: RestKind,
+    pub weather: Option<Weather>,
 }
 
 pub enum RestKind {
@@ -272,6 +302,7 @@ pub struct ClockScene {
     pub agenda: String,
     pub pct: Option<u32>,
     pub charging: bool,
+    pub weather: Option<Weather>,
 }
 
 pub enum Scene {
@@ -312,6 +343,12 @@ pub struct Renderer {
     fmt_day: IDWriteTextFormat,
     fmt_today: IDWriteTextFormat,
     fmt_agenda: IDWriteTextFormat,
+    fmt_weather_icon: IDWriteTextFormat,
+    fmt_weather_temp: IDWriteTextFormat,
+    fmt_weather_sun: IDWriteTextFormat,
+    fmt_weather_clock_temp: IDWriteTextFormat,
+    fmt_weather_desc: IDWriteTextFormat,
+    fmt_weather_loc: IDWriteTextFormat,
 }
 
 macro_rules! step {
@@ -603,6 +640,79 @@ impl Renderer {
                 )
             );
 
+            let fmt_weather_icon = step!(
+                "CreateTextFormat(Segoe UI Emoji 10)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI Emoji"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_weather_temp = step!(
+                "CreateTextFormat(Segoe UI 11 600 left)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_weather_sun = step!(
+                "CreateTextFormat(Segoe UI Emoji 24)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI Emoji"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    24.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_weather_clock_temp = step!(
+                "CreateTextFormat(Segoe UI 17 700)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    700,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    17.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_weather_desc = step!(
+                "CreateTextFormat(Segoe UI 10.5 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.5,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_weather_loc = step!(
+                "CreateTextFormat(Segoe UI 11 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+
             let path = step!("CreatePathGeometry", build_path(&factory, &size));
             let scale = dpi / 96.0;
             let pw = ((size.outer_w() * scale).round() as i32).max(1) as u32;
@@ -648,6 +758,12 @@ impl Renderer {
                 fmt_day,
                 fmt_today,
                 fmt_agenda,
+                fmt_weather_icon,
+                fmt_weather_temp,
+                fmt_weather_sun,
+                fmt_weather_clock_temp,
+                fmt_weather_desc,
+                fmt_weather_loc,
             })
         }
     }
@@ -873,6 +989,24 @@ impl Renderer {
 
         match &rest.kind {
             RestKind::Clock => {
+                if let Some(weather) = &rest.weather {
+                    // `.weather`: absolute left 12px, icon 10px + 3px gap, bold 11px temp.
+                    set_color(brush, &c_ghost());
+                    draw_emoji(
+                        ctx,
+                        brush,
+                        &weather.icon,
+                        &self.fmt_weather_icon,
+                        rect(e + 12.0, 0.0, e + 12.0 + 16.0, h),
+                    );
+                    draw_text(
+                        ctx,
+                        brush,
+                        &format!("{}°", weather.temp),
+                        &self.fmt_weather_temp,
+                        rect(e + 12.0 + 14.0, 0.0, e + 12.0 + 92.0, h),
+                    );
+                }
                 set_color(brush, &c_ghost());
                 draw_text(
                     ctx,
@@ -1246,8 +1380,92 @@ impl Renderer {
             14.5,
         );
 
-        // Right weather column stays blank until the BMKG service is ported.
+        // Right weather column (88 wide): icon 24px, bold temp, description, location.
+        self.draw_clock_weather(ctx, brush, clock, mid_right, x1, y0, y1);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_clock_weather(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        clock: &ClockScene,
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
+    ) {
+        // Legacy placeholders when weather has not arrived yet.
+        let (icon, temp, description, location) = match &clock.weather {
+            Some(w) => (
+                w.icon.as_str(),
+                format!("{}°C", w.temp),
+                w.description.as_str(),
+                strip_rawalumbu(&w.location),
+            ),
+            None => (
+                "?",
+                String::from("--°C"),
+                String::from("Memuat cuaca"),
+                String::from("Pengasinan"),
+            ),
+        };
+
+        // flex column, align center, justify center, gap 3px; icon line 24px + mb 4.
+        let icon_h = 24.0;
+        let icon_gap = 4.0 + 3.0;
+        let temp_h = 17.0 * 1.1;
+        let desc_h = 12.6;
+        let loc_h = 13.3;
+        let total = icon_h + icon_gap + temp_h + 3.0 + desc_h + 3.0 + loc_h;
+        let mut y = top + ((bottom - top) - total) / 2.0;
+        let width = right - left;
+
+        set_color(brush, &c_ghost());
+        draw_emoji(
+            ctx,
+            brush,
+            icon,
+            &self.fmt_weather_sun,
+            rect(left, y, right, y + icon_h),
+        );
+        y += icon_h + icon_gap;
+
+        set_color(brush, &c_ghost());
+        draw_text(
+            ctx,
+            brush,
+            &temp,
+            &self.fmt_weather_clock_temp,
+            rect(left, y, right, y + temp_h),
+        );
+        y += temp_h + 3.0;
+
+        set_color(brush, &rgba(255, 255, 255, 0.62));
+        self.draw_text_ellipsis(
+            ctx,
+            brush,
+            description,
+            &self.fmt_weather_desc,
+            left,
+            y,
+            width,
+            desc_h,
+        );
+        y += desc_h + 3.0;
+
+        set_color(brush, &rgba(255, 255, 255, 0.42));
+        self.draw_text_ellipsis(
+            ctx,
+            brush,
+            &location,
+            &self.fmt_weather_loc,
+            left,
+            y,
+            width,
+            loc_h,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1297,6 +1515,22 @@ fn c_muted() -> D2D1_COLOR_F {
 }
 fn c_rule() -> D2D1_COLOR_F {
     rgba(255, 255, 255, 0.4)
+}
+
+/// Legacy `.replace(/,\s*Rawalumbu$/i, "")` for the weather location line.
+fn strip_rawalumbu(location: &str) -> String {
+    let lower = location.to_lowercase();
+    let suffix = ", rawalumbu";
+    if lower.ends_with(suffix) && location.len() >= suffix.len() {
+        let cut = location.len() - suffix.len();
+        if location.is_char_boundary(cut) {
+            let trimmed = location[..cut].trim_end();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    location.to_string()
 }
 
 /// Radial notch tint at the bottom centre (legacy charging / battery states).

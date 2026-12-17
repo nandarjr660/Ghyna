@@ -3,8 +3,13 @@
 //! Port dari `src/lib/weather.ts` Ghyna lama: pemetaan ikon berdasarkan
 //! deskripsi dan waktu lokal, serta format jam prakiraan.
 
-use chrono::{Local, NaiveDateTime, Timelike};
+use chrono::{DateTime, Local, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use windows::core::HSTRING;
+use windows::Devices::Geolocation::Geolocator;
+use windows::Foundation::{TimeSpan, Uri};
+use windows::Web::Http::HttpClient;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +77,272 @@ pub fn icon_for(
         "🌤️"
     };
     icon.to_string()
+}
+
+/// Satu hasil pencarian kota untuk pengaturan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub detail: String,
+}
+
+fn text_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// URL endpoint BMKG `presentwx` untuk koordinat tertentu.
+pub fn present_url(latitude: f64, longitude: f64) -> String {
+    format!("https://cuaca.bmkg.go.id/api/presentwx/coord?lon={longitude}&lat={latitude}")
+}
+
+/// URL prakiraan BMKG untuk kode wilayah `adm4`.
+pub fn forecast_url(adm4: &str) -> String {
+    format!(
+        "https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4={}",
+        percent_encode(adm4)
+    )
+}
+
+/// URL pencarian kota Open-Meteo.
+pub fn geocode_url(name: &str) -> String {
+    format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=6&language=id",
+        percent_encode(name)
+    )
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Parse respons `presentwx` menjadi cuaca saat ini (tanpa prakiraan).
+pub fn weather_from_present(json: &str) -> Option<Weather> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    present_parts(&root).map(|(weather, _)| weather)
+}
+
+fn present_parts(root: &Value) -> Option<(Weather, Option<String>)> {
+    let data = root.get("data")?;
+    let lokasi = data.get("lokasi").filter(|v| !v.is_null())?;
+    let current = data.get("cuaca").filter(|v| !v.is_null())?;
+
+    let description = current
+        .get("weather_desc")
+        .and_then(Value::as_str)
+        .unwrap_or("Kondisi tidak diketahui");
+    let local_datetime = current.get("local_datetime").and_then(Value::as_str);
+    let icon = icon_for(description, local_datetime, None);
+    let temp = current
+        .get("t")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .round() as i32;
+    let humidity = current
+        .get("hu")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .round() as i32;
+    let wind = current
+        .get("ws")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .round() as i32;
+
+    let joined = [text_field(lokasi, "desa"), text_field(lokasi, "kecamatan")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let location = if !joined.is_empty() {
+        joined
+    } else {
+        text_field(lokasi, "kotkab").unwrap_or_else(|| "Lokasi saat ini".to_string())
+    };
+
+    Some((
+        Weather {
+            temp,
+            icon,
+            description: description.to_string(),
+            location,
+            humidity,
+            wind,
+            forecast: Vec::new(),
+        },
+        text_field(lokasi, "adm4"),
+    ))
+}
+
+fn forecast_local_time(entry: &Value) -> Option<NaiveDateTime> {
+    let raw = entry.get("datetime").and_then(Value::as_str)?;
+    for format in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(raw.trim(), format) {
+            return Some(parsed);
+        }
+    }
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|parsed| parsed.with_timezone(&Local).naive_local())
+}
+
+/// Parse respons prakiraan BMKG: entri datar mulai `now_local`, maksimal 5.
+pub fn forecast_hours(json: &str, now_local: NaiveDateTime) -> Vec<WeatherHour> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(days) = root
+        .pointer("/data/0/cuaca")
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for day in &days {
+        let Some(entries) = day.as_array() else {
+            continue;
+        };
+        for entry in entries {
+            let Some(at) = forecast_local_time(entry) else {
+                continue;
+            };
+            if at < now_local {
+                continue;
+            }
+            let description = entry
+                .get("weather_desc")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let local_datetime = entry.get("local_datetime").and_then(Value::as_str);
+            out.push(WeatherHour {
+                time: display_time(
+                    local_datetime,
+                    entry.get("datetime").and_then(Value::as_str),
+                ),
+                temp: entry
+                    .get("t")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .round() as i32,
+                icon: icon_for(description, local_datetime, None),
+            });
+            if out.len() >= 5 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Parse hasil pencarian kota Open-Meteo.
+pub fn places_from_json(json: &str) -> Vec<Place> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|r| {
+            let name = r.get("name").and_then(Value::as_str)?.to_string();
+            let latitude = r.get("latitude").and_then(Value::as_f64)?;
+            let longitude = r.get("longitude").and_then(Value::as_f64)?;
+            let lead = text_field(r, "admin4").or_else(|| text_field(r, "admin3"));
+            let detail = [lead, text_field(r, "admin2"), text_field(r, "admin1")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(Place {
+                name,
+                latitude,
+                longitude,
+                detail,
+            })
+        })
+        .collect()
+}
+
+fn fetch_text(url: &str) -> Option<String> {
+    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
+    let client = HttpClient::new().ok()?;
+    let operation = client.GetStringAsync(&uri).ok()?;
+    let body = operation.get().ok()?;
+    Some(body.to_string())
+}
+
+/// Ambil cuaca BMKG (saat ini + prakiraan bila `adm4` tersedia).
+pub fn fetch_weather(latitude: f64, longitude: f64, now_local: NaiveDateTime) -> Option<Weather> {
+    // Inisialisasi WinRT bila thread belum punya apartment.
+    let _ = unsafe {
+        windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        )
+    };
+
+    let present = fetch_text(&present_url(latitude, longitude))?;
+    let root: Value = serde_json::from_str(&present).ok()?;
+    let (mut weather, adm4) = present_parts(&root)?;
+    if let Some(adm4) = adm4 {
+        if let Some(forecast) = fetch_text(&forecast_url(&adm4)) {
+            weather.forecast = forecast_hours(&forecast, now_local);
+        }
+    }
+    Some(weather)
+}
+
+/// Cari kota untuk pengaturan (Open-Meteo geocoding).
+pub fn search_city(name: &str) -> Vec<Place> {
+    let _ = unsafe {
+        windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        )
+    };
+    fetch_text(&geocode_url(name))
+        .map(|body| places_from_json(&body))
+        .unwrap_or_default()
+}
+
+/// Koordinat dari Windows Location, bila diizinkan.
+pub fn locate() -> Option<(f64, f64)> {
+    let _ = unsafe {
+        windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        )
+    };
+    let second = 10_000_000i64;
+    let position = Geolocator::new()
+        .ok()?
+        .GetGeopositionAsyncWithAgeAndTimeout(
+            TimeSpan {
+                Duration: 30 * 60 * second,
+            },
+            TimeSpan {
+                Duration: 10 * second,
+            },
+        )
+        .ok()?
+        .get()
+        .ok()?;
+    let point = position.Coordinate().ok()?.Point().ok()?.Position().ok()?;
+    Some((point.Latitude, point.Longitude))
 }
 
 /// Format jam `HH:MM` untuk satu entri prakiraan.
@@ -194,6 +465,100 @@ mod tests {
         let glow = sample_glow(&green).expect("warna hijau harus menghasilkan glow");
         assert!(glow[1] > glow[0] && glow[1] > glow[2], "{glow:?}");
         assert_eq!(glow[1], 150);
+    }
+
+    #[test]
+    fn present_json_matches_legacy_shape() {
+        let json = r#"{
+            "data": {
+                "lokasi": {"adm4": "32.76.05.1001", "desa": "Pengasinan", "kecamatan": "Rawalumbu", "kotkab": "Bekasi", "provinsi": "Jawa Barat"},
+                "cuaca": {"weather_desc": "Cerah Berawan", "t": 31.6, "hu": 64.4, "ws": 3.6, "local_datetime": "2026-12-17T19:00:00"}
+            }
+        }"#;
+        let w = weather_from_present(json).expect("present valid");
+        assert_eq!(w.temp, 32);
+        assert_eq!(w.icon, "☁️");
+        assert_eq!(w.description, "Cerah Berawan");
+        assert_eq!(w.location, "Pengasinan, Rawalumbu");
+        assert_eq!(w.humidity, 64);
+        assert_eq!(w.wind, 4);
+        assert!(w.forecast.is_empty());
+
+        let fallback = r#"{"data":{"lokasi":{"kotkab":"Kota Bogor"},"cuaca":{"t":25}}}"#;
+        let w = weather_from_present(fallback).expect("present minimal");
+        assert_eq!(w.description, "Kondisi tidak diketahui");
+        assert_eq!(w.location, "Kota Bogor");
+        assert_eq!(w.temp, 25);
+        assert!(weather_from_present(r#"{"data":{"lokasi":{}}}"#).is_none());
+        assert!(weather_from_present("not json").is_none());
+    }
+
+    #[test]
+    fn forecast_flattens_upcoming_entries() {
+        let json = r#"{
+            "data": [{
+                "cuaca": [
+                    [
+                        {"datetime": "2026-12-17 18:00:00", "local_datetime": "2026-12-17T18:00:00", "t": 30.2, "weather_desc": "Cerah"},
+                        {"datetime": "2026-12-17 19:00:00", "local_datetime": "2026-12-17T19:00:00", "t": 29.5, "weather_desc": "Hujan Ringan"}
+                    ],
+                    [
+                        {"datetime": "2026-12-17 20:00:00", "local_datetime": "2026-12-17T20:00:00", "t": 28.8, "weather_desc": "Berawan"},
+                        {"datetime": "2026-12-17 21:00:00", "local_datetime": "2026-12-17T21:00:00", "t": 28.0, "weather_desc": "Hujan Lebat"},
+                        {"datetime": "2026-12-17 22:00:00", "local_datetime": "2026-12-17T22:00:00", "t": 27.4, "weather_desc": "Badai Petir"},
+                        {"datetime": "2026-12-17 23:00:00", "local_datetime": "2026-12-17T23:00:00", "t": 27.0, "weather_desc": "Kabut"}
+                    ],
+                    [
+                        {"datetime": "2026-12-18 00:00:00", "local_datetime": "2026-12-18T00:00:00", "t": 26.0, "weather_desc": "Cerah"}
+                    ]
+                ]
+            }]
+        }"#;
+        let now =
+            NaiveDateTime::parse_from_str("2026-12-17 19:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let hours = forecast_hours(json, now);
+        assert_eq!(hours.len(), 5);
+        assert_eq!(hours[0].time, "19:00");
+        assert_eq!(hours[0].temp, 30);
+        assert_eq!(hours[0].icon, "🌦️");
+        assert_eq!(hours[1].time, "20:00");
+        assert_eq!(hours[1].icon, "☁️");
+        assert_eq!(hours[3].time, "22:00");
+        assert_eq!(hours[3].icon, "⛈️");
+        assert_eq!(hours[4].time, "23:00");
+        assert_eq!(hours[4].icon, "🌫️");
+        assert!(forecast_hours("garbage", now).is_empty());
+        assert!(forecast_hours(r#"{"data":[]}"#, now).is_empty());
+    }
+
+    #[test]
+    fn places_json_maps_detail_precedence() {
+        let json = r#"{
+            "results": [
+                {"name": "Pengasinan", "latitude": -6.31, "longitude": 106.98, "admin1": "Jawa Barat", "admin2": "Kota Bekasi", "admin3": "Rawalumbu", "admin4": "Pengasinan"},
+                {"name": "Pengasinan", "latitude": -6.4, "longitude": 106.8, "admin1": "Jawa Barat", "admin2": "Kota Depok", "admin3": "Sawangan"},
+                {"name": "Tanpa Koordinat", "admin1": "X"}
+            ]
+        }"#;
+        let places = places_from_json(json);
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[0].detail, "Pengasinan, Kota Bekasi, Jawa Barat");
+        assert_eq!(places[1].detail, "Sawangan, Kota Depok, Jawa Barat");
+        assert_eq!(places[1].latitude, -6.4);
+        assert!(places_from_json("{}").is_empty());
+    }
+
+    #[test]
+    fn urls_encode_parameters() {
+        assert_eq!(
+            present_url(-6.2088, 106.8456),
+            "https://cuaca.bmkg.go.id/api/presentwx/coord?lon=106.8456&lat=-6.2088"
+        );
+        assert_eq!(
+            forecast_url("32.76.05.1001"),
+            "https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=32.76.05.1001"
+        );
+        assert!(geocode_url("Kota Baru").ends_with("name=Kota%20Baru&count=6&language=id"));
     }
 
     #[test]
