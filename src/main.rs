@@ -17,7 +17,9 @@ use chrono::{Datelike, Duration as ChronoDuration, Local, Timelike};
 use geometry::NotchSize;
 use ghyna_rust::clipboard::ClipboardHistory;
 use ghyna_rust::media::{self, MediaCommand, NowPlaying};
+use ghyna_rust::notifications::{self, NotifEntry};
 use ghyna_rust::paths::data_dir;
+use ghyna_rust::peek;
 use ghyna_rust::pomodoro::{Phase, Pomodoro};
 use ghyna_rust::settings::{self, Settings};
 use ghyna_rust::shelf::{self, ShelfItem};
@@ -125,6 +127,8 @@ struct App {
     media: Option<NowPlaying>,
     media_rx: Option<Receiver<Option<NowPlaying>>>,
     media_tx: Option<Sender<MediaCommand>>,
+    notif_rx: Option<Receiver<NotifEntry>>,
+    notifs: Vec<NotifEntry>,
 
     page_index: usize,
     settings: Settings,
@@ -218,6 +222,8 @@ impl App {
             media: None,
             media_rx: None,
             media_tx: None,
+            notif_rx: Some(notifications::spawn_worker()),
+            notifs: Vec::new(),
             page_index: 0,
             settings,
             tasks,
@@ -244,27 +250,42 @@ impl App {
     }
 
     fn page_count(&self) -> usize {
-        1 + 1 // clock + todo
+        1 // clock
+            + usize::from(!self.notifs.is_empty()) // notif follows the clock only while history lives
+            + 1 // todo
             + usize::from(self.settings.water_enabled)
             + 1 // pomodoro
             + 1 // shelf
-            + usize::from(self.settings.mirror_notifications)
     }
 
     fn page_kind(&self, index: usize) -> Option<PageKind> {
         if index == 0 {
             return None;
         }
-        let mut kinds = vec![PageKind::Todo];
+        let mut kinds = Vec::new();
+        if !self.notifs.is_empty() {
+            kinds.push(PageKind::Notif);
+        }
+        kinds.push(PageKind::Todo);
         if self.settings.water_enabled {
             kinds.push(PageKind::Water);
         }
         kinds.push(PageKind::Pomodoro);
         kinds.push(PageKind::Shelf);
-        if self.settings.mirror_notifications {
-            kinds.push(PageKind::Notif);
-        }
         kinds.get(index - 1).copied()
+    }
+
+    /// Re-points the open page after the list grows or shrinks, so a toast
+    /// arriving or expiring never throws the user onto a different tab.
+    fn keep_page(&mut self, kind: Option<PageKind>) {
+        let count = self.page_count();
+        let found = match kind {
+            Some(kind) => (0..count)
+                .find(|&i| self.page_kind(i) == Some(kind))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.page_index = found;
     }
 
     fn save_tasks(&mut self) {
@@ -559,7 +580,24 @@ impl App {
                 }
             }
             Some(PageKind::Notif) => {
-                // Empty notification history; future push-service wiring fills this list.
+                // Rows mirror the renderer's layout: 34px top, content-sized
+                // cards, 3px gaps, floor at the dot row.
+                let mut y = 34.0;
+                for entry in self.notifs.iter() {
+                    let h = if entry.body.trim().is_empty() {
+                        24.0
+                    } else {
+                        36.0
+                    };
+                    if y + h > 118.0 {
+                        break;
+                    }
+                    if lx >= x0 && lx <= x1 && ly >= y && ly < y + h {
+                        notifications::open_app(&entry.aumid, entry.id);
+                        break;
+                    }
+                    y += h + 3.0;
+                }
             }
             None => {}
         }
@@ -663,6 +701,54 @@ impl App {
             if disconnected {
                 self.media_rx = None;
             }
+        }
+
+        // Mirrored toasts. System noise never reaches the page, and a focus
+        // session owns the screen until it ends.
+        let page = self.page_kind(self.page_index);
+        let mut incoming = Vec::new();
+        let mut changed = false;
+        let mut drop_rx = false;
+        if let Some(rx) = self.notif_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(entry) => incoming.push(entry),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        drop_rx = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if drop_rx {
+            self.notif_rx = None;
+        }
+        if !incoming.is_empty() {
+            let mut focus = self.pomodoro.running && self.pomodoro.phase == Phase::Focus;
+            if focus && self.pomodoro.remaining(self.now_ms()) <= 0.0 {
+                focus = false;
+            }
+            for entry in incoming {
+                if focus || peek::is_system_toast(&entry.aumid) {
+                    continue;
+                }
+                self.notifs.insert(0, entry);
+                changed = true;
+            }
+            self.notifs.truncate(notifications::NOTIF_MAX);
+        }
+        let cutoff = self.now_ms() - notifications::NOTIF_TTL_MS;
+        let before = self.notifs.len();
+        self.notifs.retain(|entry| entry.at_ms > cutoff);
+        if self.notifs.len() != before {
+            changed = true;
+        }
+        if changed {
+            // The list grows at the front and shrinks from the back, so the
+            // open tab has to be re-found by name rather than by position.
+            self.keep_page(page);
+            self.dirty = true;
         }
 
         // Weather every 30 minutes (chosen city, else Windows location).
@@ -902,6 +988,22 @@ impl App {
                     image: entry.kind == "image",
                 })
                 .collect();
+            let ttl = notifications::NOTIF_TTL_MS as f32;
+            let notifs = self
+                .notifs
+                .iter()
+                .map(|entry| NotifRow {
+                    app: if entry.app.trim().is_empty() {
+                        "Aplikasi".to_string()
+                    } else {
+                        entry.app.clone()
+                    },
+                    title: entry.title.clone(),
+                    body: entry.body.clone(),
+                    life: ((entry.at_ms + notifications::NOTIF_TTL_MS - now_ms) as f32 / ttl)
+                        .clamp(0.0, 1.0),
+                })
+                .collect();
 
             return Scene::Page(PageScene {
                 kind,
@@ -932,7 +1034,7 @@ impl App {
                 shelf,
                 clips,
                 shelf_tab: self.shelf_tab,
-                notifs: Vec::new(),
+                notifs,
             });
         } else {
             let kind = if self.showing_eyes {

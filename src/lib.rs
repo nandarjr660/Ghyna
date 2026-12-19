@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod island;
 pub mod lyrics;
 pub mod media;
+pub mod notifications;
 pub mod paths;
 pub mod peek;
 pub mod pomodoro;

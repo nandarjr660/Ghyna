@@ -42,8 +42,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -323,6 +323,8 @@ pub struct NotifRow {
     pub app: String,
     pub title: String,
     pub body: String,
+    /// Remaining share of the 60 s TTL, driving the bottom life bar.
+    pub life: f32,
 }
 
 #[derive(Clone, Default)]
@@ -415,6 +417,10 @@ pub struct Renderer {
     fmt_day: IDWriteTextFormat,
     fmt_today: IDWriteTextFormat,
     fmt_agenda: IDWriteTextFormat,
+    fmt_mono: IDWriteTextFormat,
+    fmt_item: IDWriteTextFormat,
+    fmt_detail: IDWriteTextFormat,
+    fmt_bell: IDWriteTextFormat,
     fmt_weather_icon: IDWriteTextFormat,
     fmt_weather_temp: IDWriteTextFormat,
     fmt_weather_sun: IDWriteTextFormat,
@@ -712,6 +718,57 @@ impl Renderer {
                 )
             );
 
+            let fmt_mono = step!(
+                "CreateTextFormat(Consolas 8.5 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    8.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_item = step!(
+                "CreateTextFormat(Segoe UI 11 600)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_detail = step!(
+                "CreateTextFormat(Segoe UI 9.5 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    9.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+
+            // Segoe MDL2's outlined bell stands in for the legacy 18px stroke SVG.
+            let fmt_bell = step!(
+                "CreateTextFormat(Segoe MDL2 Assets 18)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe MDL2 Assets"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    18.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+
             let fmt_weather_icon = step!(
                 "CreateTextFormat(Segoe UI Emoji 10)",
                 make_system_format(
@@ -830,6 +887,10 @@ impl Renderer {
                 fmt_day,
                 fmt_today,
                 fmt_agenda,
+                fmt_mono,
+                fmt_item,
+                fmt_detail,
+                fmt_bell,
                 fmt_weather_icon,
                 fmt_weather_temp,
                 fmt_weather_sun,
@@ -1060,9 +1121,15 @@ impl Renderer {
             PageKind::Water => ("Air", rgba(0x72, 0xc8, 0xe5, 1.0)),
             PageKind::Pomodoro => ("Mode Fokus", rgba(0xff, 0xb3, 0x76, 1.0)),
             PageKind::Shelf => ("Shelf", rgba(0xb6, 0xd8, 0x9a, 1.0)),
-            PageKind::Notif => ("Notifikasi", rgba(0xd9, 0xc5, 0xff, 1.0)),
+            PageKind::Notif => ("Notifikasi", rgba(0x8f, 0xe6, 0xb4, 1.0)),
         };
-        set_color(brush, &c_ghost());
+        // Every page title reads near-white except Notifikasi, whose legacy
+        // header sits in the global accent.
+        if page.kind == PageKind::Notif {
+            set_color(brush, &accent);
+        } else {
+            set_color(brush, &c_ghost());
+        }
         draw_text(
             ctx,
             brush,
@@ -1323,33 +1390,198 @@ impl Renderer {
                 }
             }
             PageKind::Notif => {
-                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+                // Header row: the count chip hugs the title, the TTL hint sits
+                // flush right — both on the same 22px line as the title.
+                let label = if page.notifs.is_empty() {
+                    "kosong".to_string()
+                } else {
+                    format!("{} aktif", page.notifs.len())
+                };
+                let chip_x = x0 + self.measure(title, &self.fmt_month) + 7.0;
+                let chip_w = self.measure(&label, &self.fmt_mono) + 12.0;
+                set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(chip_x, 10.0, chip_x + chip_w, 25.0),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    brush,
+                );
+                set_color(brush, &rgba(255, 255, 255, 0.07));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(chip_x + 0.5, 10.5, chip_x + chip_w - 0.5, 24.5),
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    },
+                    brush,
+                );
+                set_color(brush, &c_muted());
+                draw_text(
+                    ctx,
+                    brush,
+                    &label,
+                    &self.fmt_mono,
+                    rect(chip_x + 6.0, 10.0, chip_x + chip_w, 25.0),
+                );
+                let hint = format!(
+                    "hilang dalam {} dtk",
+                    (ghyna_rust::notifications::NOTIF_TTL_MS + 999) / 1000
+                );
+                let hint_x = x1 - self.measure(&hint, &self.fmt_mono);
+                set_color(brush, &c_muted());
+                draw_text(
+                    ctx,
+                    brush,
+                    &hint,
+                    &self.fmt_mono,
+                    rect(hint_x, 10.0, x1, 25.0),
+                );
+
                 if page.notifs.is_empty() {
+                    // Empty state: a top rule, then a centred bell + two lines.
+                    set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
+                    ctx.FillRectangle(&rect(x0, 34.0, x1, 35.0), brush);
+
+                    let l1 = "Belum ada notifikasi";
+                    let l2 = "Notifikasi aplikasi tersimpan 60 detik.";
+                    let l3 = "Notifikasi sistem dilewati.";
+                    let w1 = self.measure(l1, &self.fmt_mono);
+                    let w2 = self.measure(l2, &self.fmt_detail);
+                    let w3 = self.measure(l3, &self.fmt_detail);
+                    let text_w = w1.max(w2).max(w3);
+                    let left = (x0 + x1) / 2.0 - (18.0 + 9.0 + text_w) / 2.0;
+                    set_color(brush, &c_muted());
                     draw_text(
                         ctx,
                         brush,
-                        "Tidak ada notifikasi",
-                        &self.fmt_agenda,
-                        rect(x0, 52.0, x1, 72.0),
+                        "\u{e7ed}",
+                        &self.fmt_bell,
+                        rect(left, 67.0, left + 18.0, 85.0),
                     );
-                } else {
-                    for (i, notif) in page.notifs.iter().take(3).enumerate() {
-                        let y = 38.0 + i as f32 * 28.0;
-                        draw_text(
+                    set_color(brush, &rgba(0xe2, 0xf4, 0xea, 0.68));
+                    draw_text(
+                        ctx,
+                        brush,
+                        l1,
+                        &self.fmt_mono,
+                        rect(left + 27.0, 56.0, left + 27.0 + w1, 70.0),
+                    );
+                    set_color(brush, &c_muted());
+                    draw_text(
+                        ctx,
+                        brush,
+                        l2,
+                        &self.fmt_detail,
+                        rect(left + 27.0, 72.0, left + 27.0 + w2, 84.0),
+                    );
+                    draw_text(
+                        ctx,
+                        brush,
+                        l3,
+                        &self.fmt_detail,
+                        rect(left + 27.0, 84.0, left + 27.0 + w3, 96.0),
+                    );
+                    return Ok(());
+                }
+
+                // List: cards sized to their content, capped at the panel floor.
+                let mut y = 34.0;
+                for notif in page.notifs.iter() {
+                    let body = notif.body.trim();
+                    let h = if body.is_empty() { 24.0 } else { 36.0 };
+                    if y + h > 118.0 {
+                        break;
+                    }
+                    set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(x0, y, x1, y + h),
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        brush,
+                    );
+                    set_color(brush, &rgba(255, 255, 255, 0.03));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(x0 + 1.0, y + 1.0, x1 - 1.0, y + h - 1.0),
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        brush,
+                    );
+
+                    // 24x24 app face with the outlined bell as fallback.
+                    set_color(brush, &rgba(255, 255, 255, 0.08));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(x0 + 4.0, y + 4.0, x0 + 28.0, y + 28.0),
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        },
+                        brush,
+                    );
+                    set_color(brush, &c_muted());
+                    draw_text(
+                        ctx,
+                        brush,
+                        "\u{e7ed}",
+                        &self.fmt_bell,
+                        rect(x0 + 7.0, y + 4.0, x0 + 27.0, y + 24.0),
+                    );
+
+                    // Title shrinks; the app label stays pinned to the right.
+                    let app = notif.app.to_uppercase();
+                    let app_w = self.measure(&app, &self.fmt_mono);
+                    let app_x = (x1 - 6.0 - app_w).max(x0 + 36.0);
+                    let line_y = y + 3.0;
+                    set_color(brush, &rgba(0xef, 0xfa, 0xf3, 1.0));
+                    self.draw_text_ellipsis(
+                        ctx,
+                        brush,
+                        &notif.title,
+                        &self.fmt_item,
+                        x0 + 36.0,
+                        line_y,
+                        (app_x - 6.0 - (x0 + 36.0)).max(12.0),
+                        14.0,
+                    );
+                    set_color(brush, &c_muted());
+                    draw_text(
+                        ctx,
+                        brush,
+                        &app,
+                        &self.fmt_mono,
+                        rect(app_x, line_y, x1 - 6.0, line_y + 14.0),
+                    );
+                    if !body.is_empty() {
+                        set_color(brush, &rgba(0xe2, 0xf4, 0xea, 0.68));
+                        self.draw_text_ellipsis(
                             ctx,
                             brush,
-                            &notif.title,
-                            &self.fmt_agenda,
-                            rect(x0, y, x1 - 90.0, y + 18.0),
-                        );
-                        draw_text(
-                            ctx,
-                            brush,
-                            &notif.body,
-                            &self.fmt_agenda,
-                            rect(x0 + 100.0, y, x1, y + 18.0),
+                            body,
+                            &self.fmt_detail,
+                            x0 + 36.0,
+                            y + 17.0,
+                            (x1 - 6.0) - (x0 + 36.0),
+                            14.0,
                         );
                     }
+
+                    // The remaining lifetime drains left to right along the base.
+                    set_color(brush, &rgba(255, 255, 255, 0.05));
+                    ctx.FillRectangle(&rect(x0, y + h - 1.5, x1, y + h), brush);
+                    let life = notif.life.clamp(0.0, 1.0);
+                    if life > 0.0 {
+                        set_color(brush, &rgba(0x8f, 0xe6, 0xb4, 0.55));
+                        ctx.FillRectangle(
+                            &rect(x0, y + h - 1.5, x0 + (x1 - x0) * life, y + h),
+                            brush,
+                        );
+                    }
+                    y += h + 3.0;
                 }
             }
         }
@@ -1924,6 +2156,24 @@ impl Renderer {
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
+    }
+
+    /// Width of a single line, used to size chips that hug their label the way
+    /// the legacy flex header did.
+    unsafe fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0.0;
+        }
+        let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, 4096.0, 64.0) else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            0.0
+        }
     }
 }
 
