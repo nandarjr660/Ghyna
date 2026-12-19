@@ -733,6 +733,12 @@ impl App {
                 if focus || peek::is_system_toast(&entry.aumid) {
                     continue;
                 }
+                log_line(&format!(
+                    "notif {} photo={} icon={}",
+                    entry.title,
+                    entry.photo.is_some(),
+                    entry.icon.is_some()
+                ));
                 self.notifs.insert(0, entry);
                 changed = true;
             }

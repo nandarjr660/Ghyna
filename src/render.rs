@@ -883,6 +883,11 @@ impl Renderer {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let wic: Option<IWICImagingFactory> =
                 CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER).ok();
+            log_line(if wic.is_some() {
+                "renderer: wic ready"
+            } else {
+                "renderer: wic unavailable"
+            });
 
             Ok(Self {
                 dcomp,
@@ -945,25 +950,45 @@ impl Renderer {
 
     /// WIC decode of a `data:*;base64,` face into a premultiplied D2D bitmap.
     fn decode_face(&self, ctx: &ID2D1DeviceContext, url: &str) -> Option<ID2D1Bitmap1> {
-        let wic = self.wic.as_ref()?;
-        let comma = url.find(',')?;
+        match self.try_decode_face(ctx, url) {
+            Ok(bitmap) => Some(bitmap),
+            Err(why) => {
+                log_line(&format!("face: {why}"));
+                None
+            }
+        }
+    }
+
+    fn try_decode_face(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        url: &str,
+    ) -> std::result::Result<ID2D1Bitmap1, String> {
+        let wic = self.wic.as_ref().ok_or("no wic factory")?;
+        let comma = url.find(',').ok_or("malformed data url")?;
         let (head, payload) = (&url[..comma], &url[comma + 1..]);
         if !head.contains(";base64") {
-            return None;
+            return Err("not a base64 data url".into());
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(payload)
-            .ok()?;
+            .map_err(|e| format!("base64: {e}"))?;
         unsafe {
             // `InitializeFromMemory` borrows `bytes`, so every read happens
             // before it drops; `CreateBitmapFromWicBitmap` copies the pixels.
-            let stream = wic.CreateStream().ok()?;
-            stream.InitializeFromMemory(&bytes).ok()?;
+            let stream = wic
+                .CreateStream()
+                .map_err(|e| format!("CreateStream: {e}"))?;
+            stream
+                .InitializeFromMemory(&bytes)
+                .map_err(|e| format!("InitializeFromMemory: {e}"))?;
             let decoder = wic
                 .CreateDecoderFromStream(&stream, core::ptr::null(), WICDecodeMetadataCacheOnLoad)
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            let converter = wic.CreateFormatConverter().ok()?;
+                .map_err(|e| format!("CreateDecoderFromStream: {e}"))?;
+            let frame = decoder.GetFrame(0).map_err(|e| format!("GetFrame: {e}"))?;
+            let converter = wic
+                .CreateFormatConverter()
+                .map_err(|e| format!("CreateFormatConverter: {e}"))?;
             converter
                 .Initialize(
                     &frame,
@@ -973,8 +998,9 @@ impl Renderer {
                     0.0,
                     WICBitmapPaletteTypeCustom,
                 )
-                .ok()?;
-            ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
+                .map_err(|e| format!("converter Initialize: {e}"))?;
+            ctx.CreateBitmapFromWicBitmap(&converter, None)
+                .map_err(|e| format!("CreateBitmapFromWicBitmap: {e}"))
         }
     }
 

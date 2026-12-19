@@ -557,8 +557,9 @@ fn picture_path(src: &str) -> Option<PathBuf> {
         .trim()
         .trim_start_matches("file://")
         .trim_start_matches("file:");
-    let decoded = percent_decode(raw);
-    if decoded.starts_with('/') || decoded.contains(':') {
+    // `file:///C:/x` leaves `/C:/x`; drop the slashes so the drive letter wins.
+    let decoded = percent_decode(raw.trim_start_matches('/'));
+    if decoded.contains(':') {
         Some(PathBuf::from(decoded.replace('/', "\\")))
     } else {
         None
@@ -576,7 +577,7 @@ fn read_picture(src: &str) -> Option<String> {
     }
     let path = picture_path(src)?;
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() > 4 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
@@ -743,7 +744,7 @@ mod tests {
     fn decodes_a_file_url_into_a_windows_path() {
         assert_eq!(
             picture_path("file:///C:/Users/a%20b/icon.png").as_deref(),
-            Some(Path::new("\\C:\\Users\\a b\\icon.png"))
+            Some(Path::new("C:\\Users\\a b\\icon.png"))
         );
     }
 
