@@ -1002,6 +1002,7 @@ impl App {
                     body: entry.body.clone(),
                     life: ((entry.at_ms + notifications::NOTIF_TTL_MS - now_ms) as f32 / ttl)
                         .clamp(0.0, 1.0),
+                    face: entry.photo.clone().or_else(|| entry.icon.clone()),
                 })
                 .collect();
 

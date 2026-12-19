@@ -4,9 +4,12 @@
 //! gradient eyes, plus the 400x132 clock/calendar page. Everything is drawn
 //! in DIPs; the composition surface is physical pixels.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 use crate::geometry::{self, NotchSize};
+use base64::Engine as _;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -15,13 +18,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+    D2D1CreateDevice, ID2D1Bitmap1, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink,
@@ -49,6 +52,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory2, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 
 use ghyna_rust::weather::Weather;
 
@@ -325,6 +335,8 @@ pub struct NotifRow {
     pub body: String,
     /// Remaining share of the 60 s TTL, driving the bottom life bar.
     pub life: f32,
+    /// `photo` (preferred) or `icon` data URL painted into the 24 px face.
+    pub face: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -427,6 +439,11 @@ pub struct Renderer {
     fmt_weather_clock_temp: IDWriteTextFormat,
     fmt_weather_desc: IDWriteTextFormat,
     fmt_weather_loc: IDWriteTextFormat,
+
+    /// WIC factory for decoding notification face data URLs (needs COM).
+    wic: Option<IWICImagingFactory>,
+    /// Decoded face bitmaps keyed by data URL; `None` = decode failed.
+    faces: RefCell<HashMap<String, Option<ID2D1Bitmap1>>>,
 }
 
 macro_rules! step {
@@ -861,6 +878,12 @@ impl Renderer {
             );
             step!("IDCompositionDevice::Commit", dcomp.Commit());
 
+            // COM for the WIC face decoder; the render thread usually has no
+            // apartment yet, and a mode clash is harmless here.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic: Option<IWICImagingFactory> =
+                CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER).ok();
+
             Ok(Self {
                 dcomp,
                 visual,
@@ -897,7 +920,96 @@ impl Renderer {
                 fmt_weather_clock_temp,
                 fmt_weather_desc,
                 fmt_weather_loc,
+                wic,
+                faces: RefCell::new(HashMap::new()),
             })
+        }
+    }
+
+    /// Decoded face for `url`, cached per data URL (negative results too).
+    fn face_bitmap(&self, ctx: &ID2D1DeviceContext, url: &str) -> Option<ID2D1Bitmap1> {
+        if let Some(hit) = self.faces.borrow().get(url) {
+            return hit.clone();
+        }
+        // Only inline data reaches the renderer; the worker already turns
+        // local files into data URLs, so remote URLs fall back to the bell.
+        let decoded = url
+            .starts_with("data:")
+            .then(|| self.decode_face(ctx, url))
+            .flatten();
+        self.faces
+            .borrow_mut()
+            .insert(url.to_string(), decoded.clone());
+        decoded
+    }
+
+    /// WIC decode of a `data:*;base64,` face into a premultiplied D2D bitmap.
+    fn decode_face(&self, ctx: &ID2D1DeviceContext, url: &str) -> Option<ID2D1Bitmap1> {
+        let wic = self.wic.as_ref()?;
+        let comma = url.find(',')?;
+        let (head, payload) = (&url[..comma], &url[comma + 1..]);
+        if !head.contains(";base64") {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .ok()?;
+        unsafe {
+            // `InitializeFromMemory` borrows `bytes`, so every read happens
+            // before it drops; `CreateBitmapFromWicBitmap` copies the pixels.
+            let stream = wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(&bytes).ok()?;
+            let decoder = wic
+                .CreateDecoderFromStream(&stream, core::ptr::null(), WICDecodeMetadataCacheOnLoad)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
+        }
+    }
+
+    /// Paints `bitmap` into the 24 px face with the legacy
+    /// `object-fit: cover` — scaled up, centred, rounded-fill clipped.
+    fn draw_face(&self, ctx: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, left: f32, top: f32) {
+        unsafe {
+            let size = bitmap.GetSize();
+            let iw = size.width.max(1.0);
+            let ih = size.height.max(1.0);
+            let scale = (24.0 / iw).max(24.0 / ih);
+            let transform = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: left + (24.0 - iw * scale) * 0.5,
+                M32: top + (24.0 - ih * scale) * 0.5,
+            };
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            if let Ok(face) = ctx.CreateBitmapBrush(bitmap, Some(&props), None) {
+                face.SetTransform(&transform);
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(left, top, left + 24.0, top + 24.0),
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    &face,
+                );
+            }
         }
     }
 
@@ -1513,7 +1625,8 @@ impl Renderer {
                         brush,
                     );
 
-                    // 24x24 app face with the outlined bell as fallback.
+                    // 24x24 app face: the toast image when it decodes, else
+                    // the outlined bell on the tinted plate.
                     set_color(brush, &rgba(255, 255, 255, 0.08));
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1523,14 +1636,22 @@ impl Renderer {
                         },
                         brush,
                     );
-                    set_color(brush, &c_muted());
-                    draw_text(
-                        ctx,
-                        brush,
-                        "\u{e7ed}",
-                        &self.fmt_bell,
-                        rect(x0 + 7.0, y + 4.0, x0 + 27.0, y + 24.0),
-                    );
+                    let face = notif
+                        .face
+                        .as_deref()
+                        .and_then(|url| self.face_bitmap(ctx, url));
+                    if let Some(bitmap) = face {
+                        self.draw_face(ctx, &bitmap, x0 + 4.0, y + 4.0);
+                    } else {
+                        set_color(brush, &c_muted());
+                        draw_text(
+                            ctx,
+                            brush,
+                            "\u{e7ed}",
+                            &self.fmt_bell,
+                            rect(x0 + 7.0, y + 4.0, x0 + 27.0, y + 24.0),
+                        );
+                    }
 
                     // Title shrinks; the app label stays pinned to the right.
                     let app = notif.app.to_uppercase();
