@@ -987,12 +987,12 @@ impl Renderer {
             let ih = size.height.max(1.0);
             let scale = (24.0 / iw).max(24.0 / ih);
             let transform = Matrix3x2 {
-                M11: scale,
-                M12: 0.0,
-                M21: 0.0,
-                M22: scale,
-                M31: left + (24.0 - iw * scale) * 0.5,
-                M32: top + (24.0 - ih * scale) * 0.5,
+                m11: scale,
+                m12: 0.0,
+                m21: 0.0,
+                m22: scale,
+                m31: left + (24.0 - iw * scale) * 0.5,
+                m32: top + (24.0 - ih * scale) * 0.5,
             };
             let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
