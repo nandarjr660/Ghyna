@@ -79,8 +79,8 @@ fn run(tx: std::sync::mpsc::Sender<NotifEntry>) {
         log("notifications: listener unavailable");
         return;
     };
-    let unavailable = UserNotificationListenerAccessStatus::Unavailable;
-    if listener.GetAccessStatus().unwrap_or(unavailable)
+    let unspecified = UserNotificationListenerAccessStatus::Unspecified;
+    if listener.GetAccessStatus().unwrap_or(unspecified)
         != UserNotificationListenerAccessStatus::Allowed
     {
         // The request can only show its consent UI from an interactive
@@ -88,7 +88,7 @@ fn run(tx: std::sync::mpsc::Sender<NotifEntry>) {
         let status = listener
             .RequestAccessAsync()
             .and_then(|op| op.join())
-            .unwrap_or(unavailable);
+            .unwrap_or(unspecified);
         if status != UserNotificationListenerAccessStatus::Allowed {
             log("notifications: access denied");
             return;
@@ -223,16 +223,14 @@ fn walk(key: &RegKey, rel: String, depth: u8, out: &mut Vec<String>) {
     if depth == 0 {
         return;
     }
-    if let Ok(names) = key.enum_keys() {
-        for name in names.flatten() {
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}\\{name}")
-            };
-            if let Ok(sub) = key.open_subkey(&name) {
-                walk(&sub, child, depth - 1, out);
-            }
+    for name in key.enum_keys().flatten() {
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}\\{name}")
+        };
+        if let Ok(sub) = key.open_subkey(&name) {
+            walk(&sub, child, depth - 1, out);
         }
     }
 }
@@ -273,7 +271,8 @@ fn describe(
         .ok()?
         .Visual()
         .ok()?
-        .GetBinding(&template)?;
+        .GetBinding(&template)
+        .ok()?;
     let texts: Vec<String> = binding
         .GetTextElements()
         .ok()?
