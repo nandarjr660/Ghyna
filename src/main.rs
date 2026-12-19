@@ -6,6 +6,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod anim;
 mod geometry;
 mod render;
 
@@ -13,6 +14,7 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anim::SizeTween;
 use chrono::{Datelike, Duration as ChronoDuration, Local, Timelike};
 use geometry::NotchSize;
 use ghyna_rust::clipboard::ClipboardHistory;
@@ -48,15 +50,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CREATESTRUCTW, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR,
-    MB_OK, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, CREATESTRUCTW, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SM_CXSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY,
     WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_ID: usize = 1;
+/// Idle cadence: enough for the eyes and the clock, cheap while resting.
+const IDLE_FRAME_MS: u32 = 33;
+/// While a size transition runs the loop matches legacy CSS at ~60 Hz
+/// (port-plan: "Event loop 60 Hz untuk animasi; hemat saat idle").
+const ANIM_FRAME_MS: u32 = 16;
 const HOTKEY_QUIT: i32 = 1;
 const HOTKEY_PANEL: i32 = 2;
 const HOTKEY_PAGE_LEFT: i32 = 3;
@@ -87,6 +95,10 @@ struct App {
     init_error: Option<String>,
     render_error: Option<String>,
     size: NotchSize,
+    /// Live silhouette transition; `None` when the size is settled.
+    size_tween: Option<SizeTween>,
+    /// Windows "Animation effects" (legacy `prefers-reduced-motion`).
+    motion: bool,
     dpi: f32,
     scale: f32,
     win_x: i32,
@@ -183,6 +195,8 @@ impl App {
             init_error,
             render_error: None,
             size: geometry::IDLE,
+            size_tween: None,
+            motion: animations_enabled(),
             dpi,
             scale: dpi / 96.0,
             win_x: 0,
@@ -426,22 +440,63 @@ impl App {
             self.blink_start = None;
         }
         self.dirty = true;
-        self.resize_to_state();
+        self.resize_to_state(true);
     }
 
-    fn resize_to_state(&mut self) {
-        let new_size = if self.panel_open {
+    /// Move the silhouette to the size its state calls for. `animate` is off
+    /// only at launch, so the notch mounts already settled (legacy behavior).
+    fn resize_to_state(&mut self, animate: bool) {
+        let target = if self.panel_open {
             geometry::PANEL
         } else if self.charging {
             geometry::CHARGING
         } else {
             geometry::IDLE
         };
-        if new_size.outer_w() != self.size.outer_w() || new_size.height != self.size.height {
-            self.size = new_size;
-            self.dirty = true;
+        // A transition already heading for this target keeps running.
+        if let Some(tween) = self.size_tween {
+            if same_size(tween.target(), target) {
+                self.apply_layout(false);
+                return;
+            }
         }
+        // Start (or retarget) from the size on screen right now so the
+        // silhouette never jumps mid-flight.
+        let from = match self.size_tween {
+            Some(tween) => tween.size_at(Instant::now()).unwrap_or(tween.target()),
+            None => self.size,
+        };
+        if same_size(from, target) {
+            self.size_tween = None;
+            self.size = target;
+            self.set_frame_rate(IDLE_FRAME_MS);
+            self.apply_layout(false);
+            self.dirty = true;
+            return;
+        }
+        if !self.motion || !animate {
+            // Reduced motion (or launch): snap, like the legacy
+            // `prefers-reduced-motion` branch.
+            self.size_tween = None;
+            self.size = target;
+            self.set_frame_rate(IDLE_FRAME_MS);
+            self.apply_layout(false);
+            self.dirty = true;
+            return;
+        }
+        self.size = from;
+        self.size_tween = Some(SizeTween::new(from, target, Instant::now()));
+        self.set_frame_rate(ANIM_FRAME_MS);
         self.apply_layout(false);
+        self.dirty = true;
+    }
+
+    /// Animation frames run at 60 Hz during a transition and fall back to the
+    /// idle cadence when the silhouette settles.
+    fn set_frame_rate(&self, ms: u32) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_ID, ms, None);
+        }
     }
 
     /// Recreate the composition surface for the current logical size and DPI,
@@ -645,13 +700,26 @@ impl App {
         let dt = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
 
+        // Drive the silhouette transition: width/height spring, radius and
+        // ears ease-out (design.md 3.4).
+        if let Some(tween) = self.size_tween {
+            let stepped = tween.size_at(now);
+            self.size = stepped.unwrap_or_else(|| tween.target());
+            self.apply_layout(false);
+            self.dirty = true;
+            if stepped.is_none() {
+                self.size_tween = None;
+                self.set_frame_rate(IDLE_FRAME_MS);
+            }
+        }
+
         if self.refresh_clock() {
             self.dirty = true;
         }
         if self.refresh_power() {
             self.dirty = true;
             if !self.panel_open {
-                self.resize_to_state();
+                self.resize_to_state(true);
             }
         }
 
@@ -1148,6 +1216,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+fn same_size(a: NotchSize, b: NotchSize) -> bool {
+    a.body_w == b.body_w && a.height == b.height && a.radius == b.radius && a.ear == b.ear
+}
+
+/// Windows "Animation effects" setting, the native stand-in for the legacy
+/// `prefers-reduced-motion` media query (design.md 3: transitions off).
+fn animations_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && enabled != 0
+    }
+}
+
 fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1228,7 +1316,7 @@ fn run() -> Result<()> {
 
     // Initial layout and first render. Show the (still transparent) window
     // before rendering so the first committed frame is presented by DWM.
-    app.resize_to_state();
+    app.resize_to_state(false);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -1272,7 +1360,7 @@ fn run() -> Result<()> {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             0x27, // Right
         );
-        SetTimer(Some(hwnd), TIMER_ID, 33, None);
+        SetTimer(Some(hwnd), TIMER_ID, IDLE_FRAME_MS, None);
     }
 
     let mut msg = MSG::default();

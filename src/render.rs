@@ -415,6 +415,10 @@ pub struct Renderer {
     factory: ID2D1Factory,
     path: ID2D1Geometry,
     surface: IDCompositionSurface,
+    /// Physical pixels the surface was allocated for; a surface that is big
+    /// enough is reused so the size animation does not realloc every frame.
+    surface_pw: u32,
+    surface_ph: u32,
     size: NotchSize,
     dpi: f32,
 
@@ -902,6 +906,8 @@ impl Renderer {
                 factory,
                 path,
                 surface,
+                surface_pw: pw,
+                surface_ph: ph,
                 size,
                 dpi,
                 fmt_rest_time,
@@ -1048,15 +1054,22 @@ impl Renderer {
         let pw = ((size.outer_w() * scale).round() as i32).max(1) as u32;
         let ph = ((size.height * scale).round() as i32).max(1) as u32;
         unsafe {
-            let surface = self.dcomp.CreateSurface(
-                pw,
-                ph,
-                DXGI_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM.0),
-                DXGI_ALPHA_MODE(DXGI_ALPHA_MODE_PREMULTIPLIED.0),
-            )?;
-            self.visual.SetContent(&surface)?;
-            self.dcomp.Commit()?;
-            self.surface = surface;
+            // The window clips whatever the surface holds, so an oversized
+            // surface is fine: the size animation then only rebuilds the path
+            // instead of reallocating a buffer on every frame.
+            if pw > self.surface_pw || ph > self.surface_ph {
+                let surface = self.dcomp.CreateSurface(
+                    pw,
+                    ph,
+                    DXGI_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM.0),
+                    DXGI_ALPHA_MODE(DXGI_ALPHA_MODE_PREMULTIPLIED.0),
+                )?;
+                self.visual.SetContent(&surface)?;
+                self.dcomp.Commit()?;
+                self.surface = surface;
+                self.surface_pw = pw;
+                self.surface_ph = ph;
+            }
             self.path = build_path(&self.factory, &size)?;
         }
         self.size = size;
