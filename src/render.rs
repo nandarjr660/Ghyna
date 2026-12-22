@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 use crate::geometry::{self, NotchSize};
+use crate::icons::Icons;
 use base64::Engine as _;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
@@ -413,6 +414,7 @@ pub struct Renderer {
     #[allow(dead_code)]
     collection: IDWriteFontCollection1,
     factory: ID2D1Factory,
+    icons: Icons,
     path: ID2D1Geometry,
     surface: IDCompositionSurface,
     /// Physical pixels the surface was allocated for; a surface that is big
@@ -436,7 +438,14 @@ pub struct Renderer {
     fmt_mono: IDWriteTextFormat,
     fmt_item: IDWriteTextFormat,
     fmt_detail: IDWriteTextFormat,
-    fmt_bell: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_ntitle: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
+    fmt_label: IDWriteTextFormat,
+    fmt_amount: IDWriteTextFormat,
+    fmt_action: IDWriteTextFormat,
+    fmt_name: IDWriteTextFormat,
+    fmt_micro: IDWriteTextFormat,
     fmt_weather_icon: IDWriteTextFormat,
     fmt_weather_temp: IDWriteTextFormat,
     fmt_weather_sun: IDWriteTextFormat,
@@ -776,15 +785,100 @@ impl Renderer {
                 )
             );
 
-            // Segoe MDL2's outlined bell stands in for the legacy 18px stroke SVG.
-            let fmt_bell = step!(
-                "CreateTextFormat(Segoe MDL2 Assets 18)",
+            // Page chrome type from the legacy stylesheet: headers are 15/600
+            // display, small buttons are 9/600 caps, list labels 11.
+            let fmt_title = step!(
+                "CreateTextFormat(Segoe UI 15 600)",
                 make_system_format(
                     &dwrite,
-                    w!("Segoe MDL2 Assets"),
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    15.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_ntitle = step!(
+                "CreateTextFormat(Segoe UI 13 600)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    13.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_btn = step!(
+                "CreateTextFormat(Segoe UI 9 600)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    9.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_label = step!(
+                "CreateTextFormat(Segoe UI 12 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
                     400,
                     DWRITE_FONT_STYLE_NORMAL,
-                    18.0,
+                    12.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_amount = step!(
+                "CreateTextFormat(Consolas 32 600)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    32.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_action = step!(
+                "CreateTextFormat(Segoe UI 10 600)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    600,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_name = step!(
+                "CreateTextFormat(Segoe UI 10.5 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_micro = step!(
+                "CreateTextFormat(Consolas 9.5 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    9.5,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
@@ -864,6 +958,7 @@ impl Renderer {
             );
 
             let path = step!("CreatePathGeometry", build_path(&factory, &size));
+            let icons = step!("Icons::new", Icons::new(&factory));
             let scale = dpi / 96.0;
             let pw = ((size.outer_w() * scale).round() as i32).max(1) as u32;
             let ph = ((size.height * scale).round() as i32).max(1) as u32;
@@ -905,6 +1000,7 @@ impl Renderer {
                 collection,
                 factory,
                 path,
+                icons,
                 surface,
                 surface_pw: pw,
                 surface_ph: ph,
@@ -924,7 +1020,14 @@ impl Renderer {
                 fmt_mono,
                 fmt_item,
                 fmt_detail,
-                fmt_bell,
+                fmt_title,
+                fmt_ntitle,
+                fmt_btn,
+                fmt_label,
+                fmt_amount,
+                fmt_action,
+                fmt_name,
+                fmt_micro,
                 fmt_weather_icon,
                 fmt_weather_temp,
                 fmt_weather_sun,
@@ -1227,44 +1330,64 @@ impl Renderer {
     ) -> Result<()> {
         let e = self.size.ear;
         let body_w = self.size.body_w;
-        let x0 = e + 18.0;
-        let x1 = e + body_w - 18.0;
+        let h = self.size.height;
+        // Legacy `.page` padding differs per page: Todo/Water/Pomodoro sit on
+        // 42px, Shelf/Notif on 40px.
+        let pad = match page.kind {
+            PageKind::Shelf | PageKind::Notif => 40.0,
+            _ => 42.0,
+        };
+        let x0 = e + pad;
+        let x1 = e + body_w - pad;
 
-        // Shared legacy chrome: arrows, dots, and 400px panel.
-        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+        // Shared legacy chrome: a 28x28 arrow button pinned 10px off each side
+        // of the body, vertically centred, holding a 16px round-cap stroke icon
+        // at 52% opacity.
+        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.52));
+        let icon_y = h / 2.0 - 8.0;
         if page.index > 0 {
-            draw_text(
-                ctx,
-                brush,
-                "‹",
-                &self.fmt_month,
-                rect(e + 4.0, 52.0, e + 18.0, 82.0),
-            );
+            self.icons
+                .draw(ctx, brush, "chevron_prev", e + 16.0, icon_y, 16.0, 1.9);
         }
         if page.index + 1 < page.count {
-            draw_text(
+            self.icons.draw(
                 ctx,
                 brush,
-                "›",
-                &self.fmt_month,
-                rect(x1 + 2.0, 52.0, x1 + 16.0, 82.0),
+                "chevron_next",
+                e + body_w - 32.0,
+                icon_y,
+                16.0,
+                1.9,
             );
         }
-        let dot_gap = 9.0;
-        let dots_w = (page.count as f32 - 1.0).max(0.0) * dot_gap;
-        let dot_x = e + body_w / 2.0 - dots_w / 2.0;
+
+        // Legacy `.pager`: 12px slots with a 1px gap, a 4x4 muted pill that
+        // widens to 12x4 in the accent while active, 4px off the bottom edge.
+        let slot = 12.0;
+        let gap = 1.0;
+        let total = page.count as f32 * slot + (page.count as f32 - 1.0).max(0.0) * gap;
+        let mut slot_x = e + body_w / 2.0 - total / 2.0;
         for i in 0..page.count {
             let active = i == page.index;
-            let mut color = rgba(0xef, 0xfa, 0xf3, if active { 0.92 } else { 0.28 });
-            set_color(brush, &color);
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2::new(dot_x + i as f32 * dot_gap, 124.0),
-                    radiusX: if active { 2.2 } else { 1.4 },
-                    radiusY: if active { 2.2 } else { 1.4 },
+            set_color(
+                brush,
+                &if active {
+                    rgba(0x8f, 0xe6, 0xb4, 1.0)
+                } else {
+                    rgba(0xe2, 0xf4, 0xea, 0.46)
+                },
+            );
+            let w = if active { 12.0 } else { 4.0 };
+            let cx = slot_x + slot / 2.0;
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(cx - w / 2.0, h - 12.0, cx + w / 2.0, h - 8.0),
+                    radiusX: 2.0,
+                    radiusY: 2.0,
                 },
                 brush,
             );
+            slot_x += slot + gap;
         }
 
         let (title, accent) = match page.kind {
@@ -1274,127 +1397,232 @@ impl Renderer {
             PageKind::Shelf => ("Shelf", rgba(0xb6, 0xd8, 0x9a, 1.0)),
             PageKind::Notif => ("Notifikasi", rgba(0x8f, 0xe6, 0xb4, 1.0)),
         };
-        // Every page title reads near-white except Notifikasi, whose legacy
-        // header sits in the global accent.
-        if page.kind == PageKind::Notif {
-            set_color(brush, &accent);
-        } else {
-            set_color(brush, &c_ghost());
-        }
-        draw_text(
-            ctx,
-            brush,
-            title,
-            &self.fmt_month,
-            rect(x0, 8.0, x0 + 140.0, 26.0),
-        );
 
         match page.kind {
             PageKind::Todo => {
-                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.46));
+                // Legacy `.header`: a 26px box hanging off the 10px top pad,
+                // closed by a 2.5px rule, "Tugas" at 15/600 and the add button
+                // right-aligned in muted caps.
+                set_color(brush, &c_ghost());
                 draw_text(
                     ctx,
                     brush,
-                    "+",
-                    &self.fmt_month,
-                    rect(x1 - 20.0, 8.0, x1, 26.0),
+                    title,
+                    &self.fmt_title,
+                    rect(x0, 10.0, x0 + 200.0, 33.5),
+                );
+                set_color(brush, &c_muted());
+                let add = "TAMBAH +";
+                let add_w = self.measure(add, &self.fmt_btn);
+                draw_text(
+                    ctx,
+                    brush,
+                    add,
+                    &self.fmt_btn,
+                    rect(x1 - add_w - 9.0, 10.0, x1, 33.5),
                 );
                 set_color(brush, &c_rule());
-                ctx.FillRectangle(&rect(x0, 31.0, x1, 32.0), brush);
+                ctx.FillRectangle(&rect(x0, 33.5, x1, 36.0), brush);
+
                 if page.tasks.is_empty() {
                     set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.52));
                     draw_text(
                         ctx,
                         brush,
                         "Tidak ada tugas",
-                        &self.fmt_agenda,
-                        rect(x0, 42.0, x1, 62.0),
+                        &self.fmt_label,
+                        rect(x0, 50.0, x1, 70.0),
                     );
                 } else {
                     for (i, task) in page.tasks.iter().take(3).enumerate() {
-                        let y = 36.0 + i as f32 * 28.0;
-                        set_color(
-                            brush,
-                            &rgba(0xef, 0xfa, 0xf3, if task.done { 0.38 } else { 0.86 }),
-                        );
+                        // `.ul` starts 8px below the header rule; each `li` is a
+                        // 28px row with a 16px ring, 9px of air, then the label.
+                        let y = 44.0 + i as f32 * 28.0;
+                        let cy = y + 14.0;
+                        if task.done {
+                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.36));
+                        } else {
+                            set_color(brush, &rgba(0xff, 0xff, 0xff, 0.78));
+                        }
                         ctx.DrawEllipse(
                             &D2D1_ELLIPSE {
-                                point: Vector2::new(x0 + 7.0, y + 10.0),
-                                radiusX: 5.0,
-                                radiusY: 5.0,
+                                point: Vector2::new(x0 + 8.0, cy),
+                                radiusX: 7.25,
+                                radiusY: 7.25,
                             },
                             brush,
-                            1.0,
+                            1.5,
                             None,
                         );
                         if task.done {
-                            ctx.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2::new(x0 + 7.0, y + 10.0),
-                                    radiusX: 3.2,
-                                    radiusY: 3.2,
-                                },
-                                brush,
-                            );
+                            set_color(brush, &accent);
+                            self.icons
+                                .draw(ctx, brush, "check", x0 + 3.5, cy - 4.5, 9.0, 2.6);
                         }
+                        set_color(
+                            brush,
+                            &if task.done {
+                                rgba(0xff, 0xff, 0xff, 0.36)
+                            } else {
+                                rgba(0xef, 0xfa, 0xf3, 0.94)
+                            },
+                        );
                         draw_text(
                             ctx,
                             brush,
                             &task.text,
-                            &self.fmt_agenda,
-                            rect(x0 + 18.0, y, x1 - 44.0, y + 20.0),
+                            &self.fmt_label,
+                            rect(x0 + 25.0, y, x1 - 70.0, y + 28.0),
                         );
                         if !task.time.is_empty() {
-                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.48));
+                            set_color(brush, &c_muted());
                             draw_text(
                                 ctx,
                                 brush,
                                 &task.time,
-                                &self.fmt_agenda,
-                                rect(x1 - 42.0, y, x1, y + 20.0),
+                                &self.fmt_micro,
+                                rect(x1 - 42.0, y, x1, y + 28.0),
                             );
                         }
                     }
                 }
             }
             PageKind::Water => {
-                set_color(brush, &c_ghost());
+                // Legacy `.header` on the 9px top pad: 22px tall, "Air" in the
+                // page accent, the day count beside it, then the reminder
+                // switch and the drink button pushed flush right.
+                set_color(brush, &accent);
                 draw_text(
                     ctx,
                     brush,
-                    &format!("{} / {} ml", page.water.today_ml, page.water.goal_ml),
-                    &self.fmt_weather_temp,
-                    rect(x0, 34.0, x0 + 180.0, 58.0),
+                    title,
+                    &self.fmt_title,
+                    rect(x0, 9.0, x0 + 200.0, 31.0),
+                );
+                let day_x = x0 + self.measure(title, &self.fmt_title) + 10.0;
+                set_color(brush, &c_muted());
+                draw_text(
+                    ctx,
+                    brush,
+                    "HARI INI",
+                    &self.fmt_btn,
+                    rect(day_x, 9.0, day_x + 90.0, 31.0),
+                );
+                let drink = format!("MINUM {} ML", page.water.glass_ml);
+                let drink_w = self.measure(&drink, &self.fmt_btn) + 24.0;
+                let drink_x = x1 - drink_w;
+                set_color(brush, &accent);
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(drink_x, 6.0, x1, 34.0),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    brush,
+                );
+                set_color(brush, &rgba(0x04, 0x13, 0x0a, 1.0));
+                let drop_x = drink_x + 12.0;
+                self.icons
+                    .draw(ctx, brush, "drop", drop_x, 14.5, 11.0, 2.0);
+                draw_text(
+                    ctx,
+                    brush,
+                    &drink,
+                    &self.fmt_btn,
+                    rect(drop_x + 17.0, 6.0, x1 - 12.0, 34.0),
+                );
+                let rem_right = drink_x - 4.0;
+                set_color(brush, &c_muted());
+                let sw_x = rem_right - 24.0;
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(sw_x, 13.0, sw_x + 24.0, 27.0),
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    brush,
+                );
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 0.55));
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(sw_x + 7.0, 20.0),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    brush,
+                );
+                let rem = "PENGINGAT";
+                let rem_w = self.measure(rem, &self.fmt_btn);
+                set_color(brush, &c_muted());
+                draw_text(
+                    ctx,
+                    brush,
+                    rem,
+                    &self.fmt_btn,
+                    rect(sw_x - 8.0 - rem_w, 9.0, sw_x - 8.0, 31.0),
+                );
+
+                // `.body`: amount row, progress rail, status and the hour chart.
+                let litres = page.water.today_ml as f32 / 1000.0;
+                let amt = format!("{:.1}", litres).replace('.', ",");
+                set_color(brush, &accent);
+                draw_text(
+                    ctx,
+                    brush,
+                    &amt,
+                    &self.fmt_amount,
+                    rect(x0, 39.0, x0 + 60.0, 71.0),
+                );
+                set_color(brush, &c_muted());
+                draw_text(
+                    ctx,
+                    brush,
+                    "L",
+                    &self.fmt_micro,
+                    rect(x0 + 64.0, 58.0, x0 + 80.0, 71.0),
+                );
+                draw_text(
+                    ctx,
+                    brush,
+                    &format!("dari {} L", page.water.goal_ml / 1000),
+                    &self.fmt_micro,
+                    rect(x0 + 86.0, 58.0, x0 + 200.0, 71.0),
+                );
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 0.12));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x0, 81.0, x1, 83.0),
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    brush,
                 );
                 set_color(brush, &accent);
-                ctx.FillRectangle(
-                    &rect(
-                        x0,
-                        61.0,
-                        x0 + 180.0 * page.water.pct.min(100) as f32 / 100.0,
-                        63.5,
-                    ),
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(
+                            x0,
+                            81.0,
+                            x0 + (x1 - x0) * page.water.pct.min(100) as f32 / 100.0,
+                            83.0,
+                        ),
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
                     brush,
                 );
-                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.30));
-                ctx.FillRectangle(&rect(x0, 61.0, x0 + 180.0, 63.5), brush);
-                set_color(brush, &c_ghost());
-                draw_text(
-                    ctx,
-                    brush,
-                    &format!("+{} ml  Minum", page.water.glass_ml),
-                    &self.fmt_agenda,
-                    rect(x1 - 98.0, 36.0, x1, 62.0),
-                );
-                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.42));
+                set_color(brush, &c_muted());
                 draw_text(
                     ctx,
                     brush,
                     &page.water.status,
-                    &self.fmt_agenda,
-                    rect(x0, 68.0, x1, 86.0),
+                    &self.fmt_micro,
+                    rect(x0, 88.0, x1, 100.0),
                 );
-                let bar_w = (x1 - x0 - 12.0) / page.water.hours.len().max(1) as f32;
+                // `.chart` sits bottom-right: 74px wide, bars up to 22px tall.
+                let chart_w = 74.0;
+                let chart_x = x1 - chart_w;
+                let bar_w = chart_w / page.water.hours.len().max(1) as f32;
                 let max = page
                     .water
                     .hours
@@ -1404,167 +1632,347 @@ impl Renderer {
                     .unwrap_or(1)
                     .max(1) as f32;
                 for (i, (hour, ml)) in page.water.hours.iter().enumerate() {
-                    let bx = x0 + i as f32 * bar_w;
+                    let bx = chart_x + i as f32 * bar_w;
                     let bh = 22.0 * (*ml as f32 / max);
-                    let mut c = if *hour == page.water.current_hour {
-                        accent
-                    } else {
-                        rgba(0xef, 0xfa, 0xf3, 0.20)
-                    };
-                    set_color(brush, &c);
+                    set_color(
+                        brush,
+                        &if *hour == page.water.current_hour {
+                            accent
+                        } else {
+                            rgba(0xff, 0xff, 0xff, 0.16)
+                        },
+                    );
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(bx, 116.0 - bh, bx + (bar_w - 3.0).max(2.0), 116.0),
-                            radiusX: 2.0,
-                            radiusY: 2.0,
+                            rect: rect(
+                                bx,
+                                114.0 - bh,
+                                bx + (bar_w - 2.0).max(1.5),
+                                114.0,
+                            ),
+                            radiusX: 1.0,
+                            radiusY: 1.0,
                         },
                         brush,
                     );
                 }
             }
             PageKind::Pomodoro => {
-                set_color(brush, &accent);
-                let phase = if page.pomo.break_phase {
-                    "Istirahat"
-                } else {
-                    "Fokus"
-                };
+                // Legacy grid `26px 2.5px auto 1fr 5px` on a 10px top pad:
+                // header, rule, mode labels, content, progress.
+                set_color(brush, &c_ghost());
                 draw_text(
                     ctx,
                     brush,
-                    phase,
-                    &self.fmt_agenda,
-                    rect(x0, 34.0, x0 + 130.0, 52.0),
+                    title,
+                    &self.fmt_title,
+                    rect(x0, 10.0, x0 + 200.0, 33.5),
                 );
-                set_color(brush, &c_ghost());
+                set_color(brush, &c_rule());
+                ctx.FillRectangle(&rect(x0, 36.0, x1, 38.5), brush);
+
+                // `.labels` sits 8px under the rule, modes pushed apart.
+                let focus_on = !page.pomo.break_phase;
+                set_color(
+                    brush,
+                    &if focus_on {
+                        rgba(0xff, 0xff, 0xff, 1.0)
+                    } else {
+                        rgba(0xe2, 0xf4, 0xea, 0.68)
+                    },
+                );
+                draw_text(
+                    ctx,
+                    brush,
+                    "Fokus",
+                    &self.fmt_agenda,
+                    rect(x0, 46.5, x0 + 80.0, 60.5),
+                );
+                set_color(
+                    brush,
+                    &if focus_on {
+                        rgba(0xe2, 0xf4, 0xea, 0.68)
+                    } else {
+                        rgba(0xff, 0xff, 0xff, 1.0)
+                    },
+                );
+                draw_text(
+                    ctx,
+                    brush,
+                    "Istirahat",
+                    &self.fmt_agenda,
+                    rect(x1 - 80.0, 46.5, x1, 60.5),
+                );
+
+                // `.content`: timer, a 2x30 divider, then the two actions.
+                let timer_w = 130.0;
+                set_color(
+                    brush,
+                    &if page.pomo.break_phase {
+                        rgba(0x8f, 0xd8, 0xc4, 1.0)
+                    } else {
+                        accent
+                    },
+                );
                 draw_text(
                     ctx,
                     brush,
                     &page.pomo.time,
                     &self.fmt_clock_time,
-                    rect(x0 + 10.0, 46.0, x0 + 180.0, 96.0),
+                    rect(x0, 60.5, x0 + timer_w, 108.0),
                 );
-                set_color(brush, &c_rule());
-                ctx.FillRectangle(&rect(x0, 101.0, x1, 103.5), brush);
-                set_color(brush, &accent);
-                ctx.FillRectangle(
-                    &rect(x0, 101.0, x0 + (x1 - x0) * page.pomo.progress, 103.5),
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 0.82));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x0 + timer_w + 14.0, 69.0, x0 + timer_w + 16.0, 99.0),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
                     brush,
                 );
+                let act_x = x0 + timer_w + 34.0;
                 let action = if page.pomo.running { "Jeda" } else { "Mulai" };
+                for (i, label) in [action, "Ulang"].iter().enumerate() {
+                    let bx = act_x + i as f32 * 66.0;
+                    set_color(brush, &rgba(0x8f, 0xe6, 0xb4, 0.30));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(bx, 70.25, bx + 58.0, 98.25),
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        brush,
+                    );
+                    set_color(brush, &rgba(0xff, 0xff, 0xff, 1.0));
+                    draw_text(
+                        ctx,
+                        brush,
+                        label,
+                        &self.fmt_action,
+                        rect(bx, 70.25, bx + 58.0, 98.25),
+                    );
+                }
+
+                // `.progress`: a 5px rail with a 4x10 marker at the elapsed tip.
+                set_color(brush, &rgba(0x8f, 0xe6, 0xb4, 0.18));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x0, 101.0, x1, 106.0),
+                        radiusX: 999.0,
+                        radiusY: 999.0,
+                    },
+                    brush,
+                );
+                set_color(brush, &rgba(0x8f, 0xe6, 0xb4, 0.30));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(
+                            x0,
+                            101.0,
+                            x0 + (x1 - x0) * page.pomo.progress.clamp(0.0, 1.0),
+                            106.0,
+                        ),
+                        radiusX: 999.0,
+                        radiusY: 999.0,
+                    },
+                    brush,
+                );
+                set_color(brush, &rgba(240, 250, 243, 0.85));
+                let marker_x = x0 + (x1 - x0) * page.pomo.progress;
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(marker_x - 2.0, 100.0, marker_x + 2.0, 110.0),
+                        radiusX: 999.0,
+                        radiusY: 999.0,
+                    },
+                    brush,
+                );
+            }
+            PageKind::Shelf => {
+                // Legacy `.header` is 35px tall off the 9px top pad, closed by
+                // a 2.5px rule; the clear button is centred over the body and
+                // the two icon tabs sit flush right.
                 set_color(brush, &c_ghost());
                 draw_text(
                     ctx,
                     brush,
-                    action,
-                    &self.fmt_agenda,
-                    rect(x1 - 62.0, 54.0, x1, 72.0),
+                    "Shelf Board",
+                    &self.fmt_title,
+                    rect(x0, 9.0, x0 + 200.0, 41.5),
                 );
-                draw_text(
-                    ctx,
-                    brush,
-                    "Ulang",
-                    &self.fmt_agenda,
-                    rect(x1 - 62.0, 76.0, x1, 94.0),
-                );
-            }
-            PageKind::Shelf => {
-                let tabs = ["Shelf", "Clipboard"];
-                let inactive = rgba(0xef, 0xfa, 0xf3, 0.44);
-                for (i, tab) in tabs.iter().enumerate() {
+                set_color(brush, &c_rule());
+                ctx.FillRectangle(&rect(x0, 41.5, x1, 44.0), brush);
+                let cx = e + body_w / 2.0;
+                set_color(brush, &c_muted());
+                self.icons.draw(ctx, brush, "trash", cx - 7.5, 17.75, 15.0, 1.7);
+
+                let tab_names = ["cabinet", "clipboard_tab"];
+                for (i, icon) in tab_names.iter().enumerate() {
+                    let bx = x1 - 43.0 + i as f32 * 24.0;
                     set_color(
                         brush,
-                        if i as u8 == page.shelf_tab {
-                            &accent
+                        &if i as u8 == page.shelf_tab {
+                            rgba(0xef, 0xfa, 0xf3, 1.0)
                         } else {
-                            &inactive
+                            rgba(0xef, 0xfa, 0xf3, 0.38)
                         },
                     );
-                    draw_text(
-                        ctx,
-                        brush,
-                        tab,
-                        &self.fmt_agenda,
-                        rect(
-                            x0 + i as f32 * 82.0,
-                            31.0,
-                            x0 + i as f32 * 82.0 + 70.0,
-                            49.0,
-                        ),
-                    );
+                    self.icons.draw(ctx, brush, icon, bx + 1.5, 17.25, 16.0, 1.7);
                 }
-                set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+
                 if page.shelf_tab == 0 {
                     if page.shelf.is_empty() {
+                        // `.empty-zone`: a dashed-feel 2px frame with icon+copy.
+                        set_color(brush, &rgba(114, 153, 119, 0.58));
+                        ctx.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(x0, 52.0, x1, 118.0),
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            brush,
+                            2.0,
+                            None,
+                        );
+                        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.46));
+                        self.icons
+                            .draw(ctx, brush, "folder", cx - 11.0, 66.0, 22.0, 1.7);
                         draw_text(
                             ctx,
                             brush,
-                            "Shelf kosong",
-                            &self.fmt_agenda,
-                            rect(x0, 58.0, x1, 78.0),
+                            "Tarik file ke sini",
+                            &self.fmt_label,
+                            rect(x0, 94.0, x1, 112.0),
                         );
                     } else {
                         for (i, item) in page.shelf.iter().take(4).enumerate() {
-                            let col = i % 2;
-                            let row = i / 2;
-                            let cx = x0 + col as f32 * 170.0;
-                            let cy = 58.0 + row as f32 * 30.0;
-                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.72));
+                            let bx = x0 + i as f32 * 82.0;
+                            set_color(brush, &rgba(190, 240, 210, 0.14));
+                            ctx.DrawRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: rect(bx, 52.0, bx + 76.0, 118.0),
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                },
+                                brush,
+                                1.0,
+                                None,
+                            );
+                            set_color(brush, &rgba(255, 255, 255, 0.03));
+                            ctx.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: rect(bx + 1.0, 53.0, bx + 75.0, 117.0),
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                },
+                                brush,
+                            );
+                            let thumb_c = bx + 38.0;
+                            set_color(brush, &c_muted());
+                            self.icons.draw(
+                                ctx,
+                                brush,
+                                if item.dir { "folder" } else { "file" },
+                                thumb_c - 10.0,
+                                60.0,
+                                20.0,
+                                1.7,
+                            );
+                            set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.94));
                             draw_text(
                                 ctx,
                                 brush,
                                 &item.name,
-                                &self.fmt_agenda,
-                                rect(cx, cy, cx + 155.0, cy + 20.0),
+                                &self.fmt_name,
+                                rect(bx + 5.0, 84.0, bx + 71.0, 104.0),
+                            );
+                            set_color(brush, &c_muted());
+                            draw_text(
+                                ctx,
+                                brush,
+                                if item.dir { "Folder" } else { "File" },
+                                &self.fmt_micro,
+                                rect(bx + 5.0, 104.0, bx + 71.0, 114.0),
                             );
                         }
                     }
                 } else if page.clips.is_empty() {
+                    set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.52));
                     draw_text(
                         ctx,
                         brush,
-                        "Tidak ada riwayat clipboard",
-                        &self.fmt_agenda,
+                        "Belum ada salinan",
+                        &self.fmt_label,
                         rect(x0, 58.0, x1, 78.0),
                     );
                 } else {
                     for (i, clip) in page.clips.iter().take(3).enumerate() {
-                        let y = 58.0 + i as f32 * 28.0;
+                        let y = 52.0 + i as f32 * 30.0;
+                        set_color(brush, &rgba(190, 240, 210, 0.14));
+                        ctx.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(x0, y, x1, y + 27.0),
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            },
+                            brush,
+                            1.0,
+                            None,
+                        );
+                        set_color(brush, &c_muted());
+                        self.icons.draw(
+                            ctx,
+                            brush,
+                            if clip.image { "clipboard_img" } else { "text_lines" },
+                            x0 + 7.0,
+                            y + 5.0,
+                            17.0,
+                            1.7,
+                        );
+                        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.94));
                         draw_text(
                             ctx,
                             brush,
                             if clip.image { "Gambar" } else { &clip.preview },
-                            &self.fmt_agenda,
-                            rect(x0, y, x1 - 30.0, y + 20.0),
+                            &self.fmt_label,
+                            rect(x0 + 32.0, y, x1 - 56.0, y + 27.0),
+                        );
+                        set_color(brush, &c_muted());
+                        draw_text(
+                            ctx,
+                            brush,
+                            "Salin",
+                            &self.fmt_micro,
+                            rect(x1 - 48.0, y, x1 - 8.0, y + 27.0),
                         );
                     }
                 }
             }
             PageKind::Notif => {
-                // Header row: the count chip hugs the title, the TTL hint sits
-                // flush right — both on the same 22px line as the title.
+                // Legacy `.header`: a 22px line off the 9px top pad, "Notifikasi"
+                // at 13/600 in the page accent, the count chip hugging it and
+                // the TTL hint flush right.
                 let label = if page.notifs.is_empty() {
                     "kosong".to_string()
                 } else {
                     format!("{} aktif", page.notifs.len())
                 };
-                let chip_x = x0 + self.measure(title, &self.fmt_month) + 7.0;
-                let chip_w = self.measure(&label, &self.fmt_mono) + 12.0;
-                set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(chip_x, 10.0, chip_x + chip_w, 25.0),
-                        radiusX: 5.0,
-                        radiusY: 5.0,
-                    },
+                set_color(brush, &accent);
+                draw_text(
+                    ctx,
                     brush,
+                    title,
+                    &self.fmt_ntitle,
+                    rect(x0, 9.0, x0 + 140.0, 31.0),
                 );
+                let chip_x = x0 + self.measure(title, &self.fmt_ntitle) + 7.0;
+                let chip_w = self.measure(&label, &self.fmt_micro) + 12.0;
                 set_color(brush, &rgba(255, 255, 255, 0.07));
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: rect(chip_x + 0.5, 10.5, chip_x + chip_w - 0.5, 24.5),
-                        radiusX: 4.5,
-                        radiusY: 4.5,
+                        rect: rect(chip_x, 12.5, chip_x + chip_w, 27.5),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
                     },
                     brush,
                 );
@@ -1573,51 +1981,46 @@ impl Renderer {
                     ctx,
                     brush,
                     &label,
-                    &self.fmt_mono,
-                    rect(chip_x + 6.0, 10.0, chip_x + chip_w, 25.0),
+                    &self.fmt_micro,
+                    rect(chip_x + 6.0, 9.0, chip_x + chip_w, 31.0),
                 );
                 let hint = format!(
                     "hilang dalam {} dtk",
                     (ghyna_rust::notifications::NOTIF_TTL_MS + 999) / 1000
                 );
-                let hint_x = x1 - self.measure(&hint, &self.fmt_mono);
+                let hint_x = x1 - self.measure(&hint, &self.fmt_micro);
                 set_color(brush, &c_muted());
                 draw_text(
                     ctx,
                     brush,
                     &hint,
-                    &self.fmt_mono,
-                    rect(hint_x, 10.0, x1, 25.0),
+                    &self.fmt_micro,
+                    rect(hint_x, 9.0, x1, 31.0),
                 );
 
                 if page.notifs.is_empty() {
-                    // Empty state: a top rule, then a centred bell + two lines.
-                    set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
-                    ctx.FillRectangle(&rect(x0, 34.0, x1, 35.0), brush);
+                    // Empty state: a 1px rule under the header, then a centred
+                    // outlined bell beside the two copy lines.
+                    set_color(brush, &rgba(190, 240, 210, 0.14));
+                    ctx.FillRectangle(&rect(x0, 37.0, x1, 38.0), brush);
 
                     let l1 = "Belum ada notifikasi";
                     let l2 = "Notifikasi aplikasi tersimpan 60 detik.";
                     let l3 = "Notifikasi sistem dilewati.";
-                    let w1 = self.measure(l1, &self.fmt_mono);
+                    let w1 = self.measure(l1, &self.fmt_micro);
                     let w2 = self.measure(l2, &self.fmt_detail);
                     let w3 = self.measure(l3, &self.fmt_detail);
                     let text_w = w1.max(w2).max(w3);
                     let left = (x0 + x1) / 2.0 - (18.0 + 9.0 + text_w) / 2.0;
                     set_color(brush, &c_muted());
-                    draw_text(
-                        ctx,
-                        brush,
-                        "\u{e7ed}",
-                        &self.fmt_bell,
-                        rect(left, 67.0, left + 18.0, 85.0),
-                    );
+                    self.icons.draw(ctx, brush, "bell", left, 60.0, 18.0, 1.5);
                     set_color(brush, &rgba(0xe2, 0xf4, 0xea, 0.68));
                     draw_text(
                         ctx,
                         brush,
                         l1,
-                        &self.fmt_mono,
-                        rect(left + 27.0, 56.0, left + 27.0 + w1, 70.0),
+                        &self.fmt_micro,
+                        rect(left + 27.0, 59.5, left + 27.0 + w1, 71.5),
                     );
                     set_color(brush, &c_muted());
                     draw_text(
@@ -1625,27 +2028,27 @@ impl Renderer {
                         brush,
                         l2,
                         &self.fmt_detail,
-                        rect(left + 27.0, 72.0, left + 27.0 + w2, 84.0),
+                        rect(left + 27.0, 73.5, left + 27.0 + w2, 84.5),
                     );
                     draw_text(
                         ctx,
                         brush,
                         l3,
                         &self.fmt_detail,
-                        rect(left + 27.0, 84.0, left + 27.0 + w3, 96.0),
+                        rect(left + 27.0, 84.5, left + 27.0 + w3, 95.5),
                     );
                     return Ok(());
                 }
 
                 // List: cards sized to their content, capped at the panel floor.
-                let mut y = 34.0;
+                let mut y = 35.0;
                 for notif in page.notifs.iter() {
                     let body = notif.body.trim();
                     let h = if body.is_empty() { 24.0 } else { 36.0 };
                     if y + h > 118.0 {
                         break;
                     }
-                    set_color(brush, &rgba(0xbe, 0xf0, 0xd2, 0.14));
+                    set_color(brush, &rgba(255, 255, 255, 0.03));
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: rect(x0, y, x1, y + h),
@@ -1654,14 +2057,16 @@ impl Renderer {
                         },
                         brush,
                     );
-                    set_color(brush, &rgba(255, 255, 255, 0.03));
-                    ctx.FillRoundedRectangle(
+                    set_color(brush, &rgba(190, 240, 210, 0.14));
+                    ctx.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(x0 + 1.0, y + 1.0, x1 - 1.0, y + h - 1.0),
-                            radiusX: 5.0,
-                            radiusY: 5.0,
+                            rect: rect(x0, y, x1, y + h),
+                            radiusX: 6.0,
+                            radiusY: 6.0,
                         },
                         brush,
+                        1.0,
+                        None,
                     );
 
                     // 24x24 app face: the toast image when it decodes, else
@@ -1669,7 +2074,7 @@ impl Renderer {
                     set_color(brush, &rgba(255, 255, 255, 0.08));
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(x0 + 4.0, y + 4.0, x0 + 28.0, y + 28.0),
+                            rect: rect(x0 + 5.0, y + 4.0, x0 + 29.0, y + 28.0),
                             radiusX: 7.0,
                             radiusY: 7.0,
                         },
@@ -1680,16 +2085,11 @@ impl Renderer {
                         .as_deref()
                         .and_then(|url| self.face_bitmap(ctx, url));
                     if let Some(bitmap) = face {
-                        self.draw_face(ctx, &bitmap, x0 + 4.0, y + 4.0);
+                        self.draw_face(ctx, &bitmap, x0 + 5.0, y + 4.0);
                     } else {
                         set_color(brush, &c_muted());
-                        draw_text(
-                            ctx,
-                            brush,
-                            "\u{e7ed}",
-                            &self.fmt_bell,
-                            rect(x0 + 7.0, y + 4.0, x0 + 27.0, y + 24.0),
-                        );
+                        self.icons
+                            .draw(ctx, brush, "bell", x0 + 10.0, y + 9.0, 14.0, 1.6);
                     }
 
                     // Title shrinks; the app label stays pinned to the right.

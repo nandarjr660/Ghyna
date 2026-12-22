@@ -8,6 +8,7 @@
 
 mod anim;
 mod geometry;
+mod icons;
 mod render;
 
 use std::ffi::c_void;
