@@ -446,6 +446,7 @@ pub struct Renderer {
     fmt_action: IDWriteTextFormat,
     fmt_name: IDWriteTextFormat,
     fmt_micro: IDWriteTextFormat,
+    fmt_unit: IDWriteTextFormat,
     fmt_weather_icon: IDWriteTextFormat,
     fmt_weather_temp: IDWriteTextFormat,
     fmt_weather_sun: IDWriteTextFormat,
@@ -883,6 +884,18 @@ impl Renderer {
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
+            let fmt_unit = step!(
+                "CreateTextFormat(Consolas 11 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Consolas"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    11.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
 
             let fmt_weather_icon = step!(
                 "CreateTextFormat(Segoe UI Emoji 10)",
@@ -1028,6 +1041,7 @@ impl Renderer {
                 fmt_action,
                 fmt_name,
                 fmt_micro,
+                fmt_unit,
                 fmt_weather_icon,
                 fmt_weather_temp,
                 fmt_weather_sun,
@@ -1390,11 +1404,13 @@ impl Renderer {
             slot_x += slot + gap;
         }
 
+        // Legacy has no per-page accent override: every page reads the global
+        // `--accent: #8fe6b4` (WaterPage `.title`, TimerPage `.timer span`, …).
         let (title, accent) = match page.kind {
-            PageKind::Todo => ("Tugas", rgba(0x69, 0xd3, 0x8a, 1.0)),
-            PageKind::Water => ("Air", rgba(0x72, 0xc8, 0xe5, 1.0)),
-            PageKind::Pomodoro => ("Mode Fokus", rgba(0xff, 0xb3, 0x76, 1.0)),
-            PageKind::Shelf => ("Shelf", rgba(0xb6, 0xd8, 0x9a, 1.0)),
+            PageKind::Todo => ("Tugas", rgba(0x8f, 0xe6, 0xb4, 1.0)),
+            PageKind::Water => ("Air", rgba(0x8f, 0xe6, 0xb4, 1.0)),
+            PageKind::Pomodoro => ("Mode Fokus", rgba(0x8f, 0xe6, 0xb4, 1.0)),
+            PageKind::Shelf => ("Shelf", rgba(0x8f, 0xe6, 0xb4, 1.0)),
             PageKind::Notif => ("Notifikasi", rgba(0x8f, 0xe6, 0xb4, 1.0)),
         };
 
@@ -1403,7 +1419,7 @@ impl Renderer {
                 // Legacy `.header`: a 26px box hanging off the 10px top pad,
                 // closed by a 2.5px rule, "Tugas" at 15/600 and the add button
                 // right-aligned in muted caps.
-                set_color(brush, &c_ghost());
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 1.0));
                 draw_text(
                     ctx,
                     brush,
@@ -1505,11 +1521,12 @@ impl Renderer {
                     ctx,
                     brush,
                     "HARI INI",
-                    &self.fmt_btn,
+                    &self.fmt_micro,
                     rect(day_x, 9.0, day_x + 90.0, 31.0),
                 );
                 let drink = format!("MINUM {} ML", page.water.glass_ml);
-                let drink_w = self.measure(&drink, &self.fmt_btn) + 24.0;
+                // Legacy `.drink`: pad 12 + drop 11 + gap 6 + text + pad 12.
+                let drink_w = self.measure(&drink, &self.fmt_btn) + 41.0;
                 let drink_x = x1 - drink_w;
                 set_color(brush, &accent);
                 ctx.FillRoundedRectangle(
@@ -1519,6 +1536,18 @@ impl Renderer {
                         radiusY: 6.0,
                     },
                     brush,
+                );
+                // `box-shadow: inset 0 0 0 0.5px rgba(255,255,255,.3)`.
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 0.3));
+                ctx.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(drink_x, 6.0, x1, 34.0),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    brush,
+                    0.5,
+                    None,
                 );
                 set_color(brush, &rgba(0x04, 0x13, 0x0a, 1.0));
                 let drop_x = drink_x + 12.0;
@@ -1532,8 +1561,17 @@ impl Renderer {
                     rect(drop_x + 17.0, 6.0, x1 - 12.0, 34.0),
                 );
                 let rem_right = drink_x - 4.0;
-                set_color(brush, &c_muted());
                 let sw_x = rem_right - 24.0;
+                // Legacy `.reminder.on`: track accent, knob accent-ink +10px,
+                // label promoted to `--text` (off track is white .14).
+                set_color(
+                    brush,
+                    &if page.water.enabled {
+                        accent
+                    } else {
+                        rgba(0xff, 0xff, 0xff, 0.14)
+                    },
+                );
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(sw_x, 13.0, sw_x + 24.0, 27.0),
@@ -1542,10 +1580,18 @@ impl Renderer {
                     },
                     brush,
                 );
-                set_color(brush, &rgba(0xff, 0xff, 0xff, 0.55));
+                set_color(
+                    brush,
+                    &if page.water.enabled {
+                        rgba(0x04, 0x13, 0x0a, 1.0)
+                    } else {
+                        rgba(0xff, 0xff, 0xff, 0.55)
+                    },
+                );
+                let knob_dx = if page.water.enabled { 10.0 } else { 0.0 };
                 ctx.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2::new(sw_x + 7.0, 20.0),
+                        point: Vector2::new(sw_x + 7.0 + knob_dx, 20.0),
                         radiusX: 5.0,
                         radiusY: 5.0,
                     },
@@ -1553,7 +1599,14 @@ impl Renderer {
                 );
                 let rem = "PENGINGAT";
                 let rem_w = self.measure(rem, &self.fmt_btn);
-                set_color(brush, &c_muted());
+                set_color(
+                    brush,
+                    &if page.water.enabled {
+                        c_ghost()
+                    } else {
+                        c_muted()
+                    },
+                );
                 draw_text(
                     ctx,
                     brush,
@@ -1562,36 +1615,49 @@ impl Renderer {
                     rect(sw_x - 8.0 - rem_w, 9.0, sw_x - 8.0, 31.0),
                 );
 
-                // `.body`: amount row, progress rail, status and the hour chart.
+                // `.body` (y39..114, align center): `.main` is flex1 beside
+                // the fixed 74px `.chart` with an 18px gap, so the rail and
+                // status stop at `x1 - 92` and the column floats centred.
+                let main_x1 = x1 - 92.0;
+                // `liters()` in id-ID: up to 2 decimals, trailing zeros gone.
                 let litres = page.water.today_ml as f32 / 1000.0;
-                let amt = format!("{:.1}", litres).replace('.', ",");
+                let amt = format!("{:.2}", litres);
+                let amt = amt
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .replace('.', ",");
                 set_color(brush, &accent);
                 draw_text(
                     ctx,
                     brush,
                     &amt,
                     &self.fmt_amount,
-                    rect(x0, 39.0, x0 + 60.0, 71.0),
+                    rect(x0, 44.0, x0 + 90.0, 76.0),
                 );
+                // Baseline row: unit + goal share the amount's baseline
+                // (~68.5), so both rects centre around y66.
+                let unit_x = x0 + self.measure(&amt, &self.fmt_amount) + 6.0;
                 set_color(brush, &c_muted());
                 draw_text(
                     ctx,
                     brush,
                     "L",
-                    &self.fmt_micro,
-                    rect(x0 + 64.0, 58.0, x0 + 80.0, 71.0),
+                    &self.fmt_unit,
+                    rect(unit_x, 60.0, unit_x + 16.0, 72.0),
                 );
+                let goal = format!("dari {} L", page.water.goal_ml / 1000);
+                let goal_x = unit_x + self.measure("L", &self.fmt_unit) + 6.0;
                 draw_text(
                     ctx,
                     brush,
-                    &format!("dari {} L", page.water.goal_ml / 1000),
+                    &goal,
                     &self.fmt_micro,
-                    rect(x0 + 86.0, 58.0, x0 + 200.0, 71.0),
+                    rect(goal_x, 60.0, goal_x + 90.0, 72.0),
                 );
                 set_color(brush, &rgba(0xff, 0xff, 0xff, 0.12));
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: rect(x0, 81.0, x1, 83.0),
+                        rect: rect(x0, 86.0, main_x1, 88.0),
                         radiusX: 1.0,
                         radiusY: 1.0,
                     },
@@ -1602,38 +1668,53 @@ impl Renderer {
                     &D2D1_ROUNDED_RECT {
                         rect: rect(
                             x0,
-                            81.0,
-                            x0 + (x1 - x0) * page.water.pct.min(100) as f32 / 100.0,
-                            83.0,
+                            86.0,
+                            x0 + (main_x1 - x0) * page.water.pct.min(100) as f32 / 100.0,
+                            88.0,
                         ),
                         radiusX: 1.0,
                         radiusY: 1.0,
                     },
                     brush,
                 );
-                set_color(brush, &c_muted());
+                // `.status.quiet` (reminder off) promotes to muted-strong.
+                set_color(
+                    brush,
+                    &if page.water.enabled {
+                        c_muted()
+                    } else {
+                        rgba(0xe2, 0xf4, 0xea, 0.68)
+                    },
+                );
                 draw_text(
                     ctx,
                     brush,
                     &page.water.status,
                     &self.fmt_micro,
-                    rect(x0, 88.0, x1, 100.0),
+                    rect(x0, 96.0, main_x1, 108.0),
                 );
-                // `.chart` sits bottom-right: 74px wide, bars up to 22px tall.
+                // `.chart` 74×56 (y48.5..104.5): a 40px bar band bottom-aligned
+                // at y88.5, then 5px gap and three mono 8.5 hour labels.
                 let chart_w = 74.0;
                 let chart_x = x1 - chart_w;
-                let bar_w = chart_w / page.water.hours.len().max(1) as f32;
-                let max = page
-                    .water
-                    .hours
-                    .iter()
-                    .map(|(_, ml)| *ml)
-                    .max()
-                    .unwrap_or(1)
+                let bars_bottom = 88.5;
+                let bars_h = 40.0;
+                let top = (page.water.glass_ml * 2)
+                    .max(
+                        page.water
+                            .hours
+                            .iter()
+                            .map(|(_, ml)| *ml)
+                            .max()
+                            .unwrap_or(0),
+                    )
                     .max(1) as f32;
+                let bar_w = chart_w / page.water.hours.len().max(1) as f32;
                 for (i, (hour, ml)) in page.water.hours.iter().enumerate() {
                     let bx = chart_x + i as f32 * bar_w;
-                    let bh = 22.0 * (*ml as f32 / max);
+                    // Legacy `.bars i { min-height: 1px }` keeps empty hours
+                    // visible as a hairline.
+                    let bh = (bars_h * (*ml as f32) / top).max(1.0);
                     set_color(
                         brush,
                         &if *hour == page.water.current_hour {
@@ -1644,23 +1725,54 @@ impl Renderer {
                     );
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(
-                                bx,
-                                114.0 - bh,
-                                bx + (bar_w - 2.0).max(1.5),
-                                114.0,
-                            ),
+                            rect: rect(bx, bars_bottom - bh, bx + (bar_w - 2.0).max(1.0), bars_bottom),
                             radiusX: 1.0,
                             radiusY: 1.0,
                         },
                         brush,
                     );
                 }
+                // `.labels`: first / middle / last active hour, justify-between.
+                if let (Some(first), Some(mid), Some(last)) = (
+                    page.water.hours.first(),
+                    page.water.hours.get(page.water.hours.len() / 2),
+                    page.water.hours.last(),
+                ) {
+                    set_color(brush, &c_muted());
+                    let l1 = format!("{:02}", first.0);
+                    let w1 = self.measure(&l1, &self.fmt_mono);
+                    draw_text(
+                        ctx,
+                        brush,
+                        &l1,
+                        &self.fmt_mono,
+                        rect(chart_x, 93.5, chart_x + w1, 104.5),
+                    );
+                    let l2 = format!("{:02}", mid.0);
+                    let w2 = self.measure(&l2, &self.fmt_mono);
+                    let mid_c = chart_x + chart_w / 2.0;
+                    draw_text(
+                        ctx,
+                        brush,
+                        &l2,
+                        &self.fmt_mono,
+                        rect(mid_c - w2 / 2.0, 93.5, mid_c + w2 / 2.0, 104.5),
+                    );
+                    let l3 = format!("{:02}", last.0);
+                    let w3 = self.measure(&l3, &self.fmt_mono);
+                    draw_text(
+                        ctx,
+                        brush,
+                        &l3,
+                        &self.fmt_mono,
+                        rect(x1 - w3, 93.5, x1, 104.5),
+                    );
+                }
             }
             PageKind::Pomodoro => {
                 // Legacy grid `26px 2.5px auto 1fr 5px` on a 10px top pad:
                 // header, rule, mode labels, content, progress.
-                set_color(brush, &c_ghost());
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 1.0));
                 draw_text(
                     ctx,
                     brush,
@@ -1792,7 +1904,7 @@ impl Renderer {
                 // Legacy `.header` is 35px tall off the 9px top pad, closed by
                 // a 2.5px rule; the clear button is centred over the body and
                 // the two icon tabs sit flush right.
-                set_color(brush, &c_ghost());
+                set_color(brush, &rgba(0xff, 0xff, 0xff, 1.0));
                 draw_text(
                     ctx,
                     brush,

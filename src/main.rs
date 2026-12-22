@@ -1093,10 +1093,14 @@ impl App {
                     glass_ml: self.settings.glass_ml,
                     pct,
                     enabled: self.settings.water_enabled,
-                    status: if self.settings.water_enabled {
-                        "Pengingat air aktif".to_string()
+                    // Legacy: `!enabled ? "Pengingat nonaktif" : pct >= 100 ?
+                    // "Target tercapai" : `${pct}% hari ini``.
+                    status: if !self.settings.water_enabled {
+                        "Pengingat nonaktif".to_string()
+                    } else if pct >= 100 {
+                        "Target tercapai".to_string()
                     } else {
-                        "Pengingat air nonaktif".to_string()
+                        format!("{pct}% hari ini")
                     },
                     hours,
                     current_hour: Local::now().hour(),
