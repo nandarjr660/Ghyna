@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::core::Result;
+use windows::core::{Interface, Result};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
@@ -153,7 +153,7 @@ fn parse(d: &str) -> Vec<Sub> {
     let mut cmd = 'M';
     let mut ctrl: Option<(f32, f32)> = None;
 
-    let mut num = |i: &mut usize| -> f32 {
+    let num = |i: &mut usize| -> f32 {
         match t.get(*i) {
             Some(Tok::Num(v)) => {
                 *i += 1;
@@ -396,13 +396,16 @@ impl Icons {
 
     fn geometry(&self, name: &str, px: f32) -> Option<ID2D1Geometry> {
         let q = (px * 2.0).round().max(1.0) as u32;
-        if let Some(g) = self.geo.borrow().get(&(name, q)) {
+        // Resolve the `'static` key from the icon table so the cache (which
+        // outlives this call) can own it.
+        let (key, subs) = self.subs.get_key_value(name)?;
+        let key = *key;
+        if let Some(g) = self.geo.borrow().get(&(key, q)) {
             return Some(g.clone());
         }
-        let subs = self.subs.get(name)?;
         // viewBox is 24 user units wide -> scale to the requested pixel box.
         let g = build(&self.factory, subs, q as f32 / 48.0).ok()?;
-        self.geo.borrow_mut().insert((name, q), g.clone());
+        self.geo.borrow_mut().insert((key, q), g.clone());
         Some(g)
     }
 
