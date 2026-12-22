@@ -279,7 +279,7 @@ pub fn spawn_worker() -> (Arc<Mutex<ClipboardHistory>>, Receiver<u32>) {
             lpfnWndProc: Some(proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
-            hInstance: instance,
+            hInstance: instance.into(),
             hIcon: Default::default(),
             hCursor: Default::default(),
             hbrBackground: Default::default(),
@@ -339,11 +339,11 @@ unsafe fn marked_private() -> bool {
                 let p = GlobalLock(HGLOBAL(handle.0)) as *const u32;
                 if p.is_null() {
                     // Legacy: data kosong dianggap diizinkan.
-                    Some(1)
+                    1
                 } else {
                     let value = *p;
                     let _ = GlobalUnlock(HGLOBAL(handle.0));
-                    Some(value)
+                    value
                 }
             })
         } else {
