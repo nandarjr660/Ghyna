@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap1, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -325,8 +326,12 @@ pub struct ShelfCard {
 
 #[derive(Clone, Default)]
 pub struct ClipRow {
-    pub preview: String,
+    /// Tampilan satu baris: teks preview (newlines sudah dirapikan) atau
+    /// `Gambar · {width} × {height}` — legacy `.clip-text`.
+    pub text: String,
     pub image: bool,
+    /// Baris ini baru disalin balik → label "Tersalin" (legacy `.done`).
+    pub copied: bool,
 }
 
 #[derive(Clone, Default)]
@@ -447,6 +452,9 @@ pub struct Renderer {
     fmt_name: IDWriteTextFormat,
     fmt_micro: IDWriteTextFormat,
     fmt_unit: IDWriteTextFormat,
+    fmt_kind: IDWriteTextFormat,
+    fmt_clip: IDWriteTextFormat,
+    fmt_clipact: IDWriteTextFormat,
     fmt_weather_icon: IDWriteTextFormat,
     fmt_weather_temp: IDWriteTextFormat,
     fmt_weather_sun: IDWriteTextFormat,
@@ -896,6 +904,44 @@ impl Renderer {
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 )
             );
+            // Legacy `.clip-kind`: glyph ≡/▧ at 17px, white .8, centred in
+            // an 18px box; `.clip-text` 10; `.clip-action` 9 right-aligned.
+            let fmt_kind = step!(
+                "CreateTextFormat(Segoe UI 17 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    17.0,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_clip = step!(
+                "CreateTextFormat(Segoe UI 10 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    10.0,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
+            let fmt_clipact = step!(
+                "CreateTextFormat(Segoe UI 9 400)",
+                make_system_format(
+                    &dwrite,
+                    w!("Segoe UI"),
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    9.0,
+                    DWRITE_TEXT_ALIGNMENT_RIGHT,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )
+            );
 
             let fmt_weather_icon = step!(
                 "CreateTextFormat(Segoe UI Emoji 10)",
@@ -1042,6 +1088,9 @@ impl Renderer {
                 fmt_name,
                 fmt_micro,
                 fmt_unit,
+                fmt_kind,
+                fmt_clip,
+                fmt_clipact,
                 fmt_weather_icon,
                 fmt_weather_temp,
                 fmt_weather_sun,
@@ -1450,6 +1499,12 @@ impl Renderer {
                         rect(x0, 50.0, x1, 70.0),
                     );
                 } else {
+                    // Legacy `.ul` is clipped at the page floor (y118), so the
+                    // third row only peeks out to that line.
+                    ctx.PushAxisAlignedClip(
+                        &rect(x0, 44.0, x1, 118.0),
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
                     for (i, task) in page.tasks.iter().take(3).enumerate() {
                         // `.ul` starts 8px below the header rule; each `li` is a
                         // 28px row with a 16px ring, 9px of air, then the label.
@@ -1501,6 +1556,7 @@ impl Renderer {
                             );
                         }
                     }
+                    ctx.PopAxisAlignedClip();
                 }
             }
             PageKind::Water => {
@@ -1915,8 +1971,18 @@ impl Renderer {
                 set_color(brush, &c_rule());
                 ctx.FillRectangle(&rect(x0, 41.5, x1, 44.0), brush);
                 let cx = e + body_w / 2.0;
-                set_color(brush, &c_muted());
-                self.icons.draw(ctx, brush, "trash", cx - 7.5, 17.75, 15.0, 1.7);
+                // Legacy `.clear`: hidden while the active list is empty,
+                // centred over the 35px header (15px icon → y19).
+                let has_items = if page.shelf_tab == 0 {
+                    !page.shelf.is_empty()
+                } else {
+                    !page.clips.is_empty()
+                };
+                if has_items {
+                    set_color(brush, &c_muted());
+                    self.icons
+                        .draw(ctx, brush, "trash", cx - 7.5, 19.0, 15.0, 1.7);
+                }
 
                 let tab_names = ["cabinet", "clipboard_tab"];
                 for (i, icon) in tab_names.iter().enumerate() {
@@ -1929,16 +1995,17 @@ impl Renderer {
                             rgba(0xef, 0xfa, 0xf3, 0.38)
                         },
                     );
-                    self.icons.draw(ctx, brush, icon, bx + 1.5, 17.25, 16.0, 1.7);
+                    self.icons.draw(ctx, brush, icon, bx + 1.5, 18.5, 16.0, 1.7);
                 }
 
                 if page.shelf_tab == 0 {
                     if page.shelf.is_empty() {
-                        // `.empty-zone`: a dashed-feel 2px frame with icon+copy.
+                        // `.empty-zone`: 9px under the header rule (y53),
+                        // 2px frame with icon + `.empty-copy` muted-strong.
                         set_color(brush, &rgba(114, 153, 119, 0.58));
                         ctx.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: rect(x0, 52.0, x1, 118.0),
+                                rect: rect(x0, 53.0, x1, 118.0),
                                 radiusX: 8.0,
                                 radiusY: 8.0,
                             },
@@ -1949,6 +2016,7 @@ impl Renderer {
                         set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.46));
                         self.icons
                             .draw(ctx, brush, "folder", cx - 11.0, 66.0, 22.0, 1.7);
+                        set_color(brush, &rgba(0xe2, 0xf4, 0xea, 0.68));
                         draw_text(
                             ctx,
                             brush,
@@ -2009,17 +2077,40 @@ impl Renderer {
                         }
                     }
                 } else if page.clips.is_empty() {
-                    set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.52));
+                    // Legacy `.empty-zone clipboard-empty`: the same 2px frame
+                    // as the shelf zone with the clipboard icon over the copy.
+                    set_color(brush, &rgba(114, 153, 119, 0.58));
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(x0, 53.0, x1, 118.0),
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        brush,
+                        2.0,
+                        None,
+                    );
+                    set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.46));
+                    self.icons
+                        .draw(ctx, brush, "clipboard_tab", cx - 11.0, 66.0, 22.0, 1.7);
+                    set_color(brush, &rgba(0xe2, 0xf4, 0xea, 0.68));
                     draw_text(
                         ctx,
                         brush,
                         "Belum ada salinan",
                         &self.fmt_label,
-                        rect(x0, 58.0, x1, 78.0),
+                        rect(x0, 94.0, x1, 112.0),
                     );
                 } else {
+                    // Legacy `.clip-list`: starts 9px under the header rule
+                    // (y53), 27px rows with 5px gaps (pitch 32), clipped at
+                    // the page floor (y118) like the scroll container.
+                    ctx.PushAxisAlignedClip(
+                        &rect(x0, 53.0, x1, 118.0),
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
                     for (i, clip) in page.clips.iter().take(3).enumerate() {
-                        let y = 52.0 + i as f32 * 30.0;
+                        let y = 53.0 + i as f32 * 32.0;
                         set_color(brush, &rgba(190, 240, 210, 0.14));
                         ctx.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -2031,33 +2122,36 @@ impl Renderer {
                             1.0,
                             None,
                         );
-                        set_color(brush, &c_muted());
-                        self.icons.draw(
-                            ctx,
-                            brush,
-                            if clip.image { "clipboard_img" } else { "text_lines" },
-                            x0 + 7.0,
-                            y + 5.0,
-                            17.0,
-                            1.7,
-                        );
-                        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 0.94));
+                        // Legacy `.clip-kind`: the glyph ≡ (text) / ▧ (image).
+                        set_color(brush, &rgba(255, 255, 255, 0.8));
                         draw_text(
                             ctx,
                             brush,
-                            if clip.image { "Gambar" } else { &clip.preview },
-                            &self.fmt_label,
-                            rect(x0 + 32.0, y, x1 - 56.0, y + 27.0),
+                            if clip.image { "▧" } else { "≡" },
+                            &self.fmt_kind,
+                            rect(x0 + 7.0, y, x0 + 25.0, y + 27.0),
                         );
-                        set_color(brush, &c_muted());
+                        let action = if clip.copied { "Tersalin" } else { "Salin" };
+                        let action_w = self.measure(action, &self.fmt_clipact);
+                        set_color(brush, &rgba(0xef, 0xfa, 0xf3, 1.0));
                         draw_text(
                             ctx,
                             brush,
-                            "Salin",
-                            &self.fmt_micro,
-                            rect(x1 - 48.0, y, x1 - 8.0, y + 27.0),
+                            &clip.text,
+                            &self.fmt_clip,
+                            rect(x0 + 33.0, y, x1 - 15.0 - action_w, y + 27.0),
+                        );
+                        // Legacy `.clip-action` muted; `.done` → accent.
+                        set_color(brush, if clip.copied { &accent } else { &c_muted() });
+                        draw_text(
+                            ctx,
+                            brush,
+                            action,
+                            &self.fmt_clipact,
+                            rect(x1 - 7.0 - action_w, y, x1 - 7.0, y + 27.0),
                         );
                     }
+                    ctx.PopAxisAlignedClip();
                 }
             }
             PageKind::Notif => {
@@ -2828,6 +2922,18 @@ impl Renderer {
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
+    }
+
+    /// Header hitboxes for the Water page, mirroring `.header` above:
+    /// returns `(drink_left, reminder_left)` for a body right edge at `x1`
+    /// so the click handler can tell the two legacy buttons apart.
+    pub fn water_header(&self, glass_ml: u32, x1: f32) -> (f32, f32) {
+        let drink = format!("MINUM {glass_ml} ML");
+        let drink_w = unsafe { self.measure(&drink, &self.fmt_btn) } + 41.0;
+        let drink_x = x1 - drink_w;
+        let rem_w = unsafe { self.measure("PENGINGAT", &self.fmt_btn) };
+        // `.reminder` =8px gap, the 24px track and its label to the left.
+        (drink_x, drink_x - 4.0 - 24.0 - 8.0 - rem_w)
     }
 
     /// Width of a single line, used to size chips that hug their label the way

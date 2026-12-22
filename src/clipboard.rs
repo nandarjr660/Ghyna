@@ -1,10 +1,38 @@
-//! Riwayat Clipboard di memori (maks. 20 teks/gambar).
-//!
-//! Bagian Windows (listener, konversi DIB, penulisan balik) ditambahkan
-//! terpisah; aturan daftar di sini diport dari `clipboard.rs` lama dan tidak
-//! pernah menyimpan data ke disk.
+//! Riwayat Clipboard di memori (maks. 20 teks/gambar), hanya di memori —
+//! hilang saat aplikasi ditutup. Konten yang ditandai aplikasi privat (password
+//! manager: "ExcludeClipboardContentFromMonitorProcessing" atau
+//! "CanIncludeInClipboardHistory" = 0) tidak pernah disimpan.
+//! Aturan daftar diport dari `clipboard.rs` legacy.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::Serialize;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, HWND_MESSAGE,
+    MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
+};
+
+/// Riwayat bersama antara thread listener dan UI.
+static SHARED: OnceLock<Arc<Mutex<ClipboardHistory>>> = OnceLock::new();
+/// Sinyal "ada item baru" agar UI me-render ulang.
+static SIGNAL: OnceLock<Sender<u32>> = OnceLock::new();
+/// Dipasang saat kita menulis clipboard sendiri agar tidak masuk dua kali.
+static SELF_COPY: AtomicBool = AtomicBool::new(false);
 
 pub const MAX_ITEMS: usize = 20;
 pub const MAX_TEXT: usize = 20_000;
@@ -143,6 +171,11 @@ impl ClipboardHistory {
         self.items.clear();
     }
 
+    /// Id item pada posisi daftar (0 = terbaru).
+    pub fn id_at(&self, index: usize) -> Option<u32> {
+        self.items.get(index).map(|item| item.id)
+    }
+
     pub fn text(&self, id: u32) -> Option<&str> {
         self.items
             .iter()
@@ -228,6 +261,208 @@ pub fn is_private(
     history_value: Option<u32>,
 ) -> bool {
     exclude_from_monitor || viewer_ignore || history_value.is_some_and(|value| value == 0)
+}
+
+/// Mulai listener clipboard di thread terpisah (jendela message-only, legacy
+/// `start()`). Mengembalikan riwayat yang dibagikan dengan UI dan penerima
+/// sinyal bertanda id setiap kali ada item baru.
+pub fn spawn_worker() -> (Arc<Mutex<ClipboardHistory>>, Receiver<u32>) {
+    let history = Arc::new(Mutex::new(ClipboardHistory::new()));
+    let (tx, rx) = mpsc::channel();
+    let _ = SHARED.set(Arc::clone(&history));
+    let _ = SIGNAL.set(tx);
+    std::thread::spawn(|| unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = w!("GhynaRustClipboard");
+        RegisterClassW(&WNDCLASSW {
+            style: Default::default(),
+            lpfnWndProc: Some(proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: Default::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: class,
+        });
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return;
+        };
+        if AddClipboardFormatListener(hwnd).is_err() {
+            return;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    });
+    (history, rx)
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CLIPBOARDUPDATE {
+        if !SELF_COPY.swap(false, Ordering::Relaxed) {
+            if let Some(data) = unsafe { read(hwnd) } {
+                record(data);
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Aplikasi menandai konten yang tak boleh disimpan (password, kode sekali
+/// pakai); port langsung dari legacy `is_private()`.
+unsafe fn marked_private() -> bool {
+    unsafe {
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
+        let exclude_hit = IsClipboardFormatAvailable(exclude).is_ok();
+        let ignore_hit = IsClipboardFormatAvailable(ignore).is_ok();
+        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let history_value = if IsClipboardFormatAvailable(history).is_ok() {
+            GetClipboardData(history).ok().map(|handle| {
+                let p = GlobalLock(HGLOBAL(handle.0)) as *const u32;
+                if p.is_null() {
+                    // Legacy: data kosong dianggap diizinkan.
+                    Some(1)
+                } else {
+                    let value = *p;
+                    let _ = GlobalUnlock(HGLOBAL(handle.0));
+                    Some(value)
+                }
+            })
+        } else {
+            None
+        };
+        is_private(exclude_hit, ignore_hit, history_value)
+    }
+}
+
+/// Baca isi clipboard (teks lalu DIB) lewat jendela listener; aplikasi lain
+/// mungkin memegang clipboard sesaat, jadi dicoba 10× dengan jeda 30 ms.
+unsafe fn read(hwnd: HWND) -> Option<ClipData> {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(Some(hwnd)).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if !opened {
+            return None;
+        }
+        let data = (|| {
+            if marked_private() {
+                return None;
+            }
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+                let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+                if p.is_null() {
+                    return None;
+                }
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+                return (!text.trim().is_empty())
+                    .then(|| ClipData::Text(text.chars().take(MAX_TEXT).collect()));
+            }
+            if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
+                let h = GetClipboardData(CF_DIB.0 as u32).ok()?;
+                let size = GlobalSize(HGLOBAL(h.0));
+                let p = GlobalLock(HGLOBAL(h.0)) as *const u8;
+                if p.is_null() || size == 0 || size > MAX_IMAGE {
+                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                    return None;
+                }
+                let bytes = std::slice::from_raw_parts(p, size).to_vec();
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+                return Some(ClipData::Image(bytes));
+            }
+            None
+        })();
+        let _ = CloseClipboard();
+        data
+    }
+}
+
+/// Simpan ke riwayat bersama dan beri tahu UI (preview gambar = BMP thumbnail
+/// base64, seperti legacy `add()`).
+fn record(data: ClipData) {
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let mut history = shared.lock().unwrap();
+    let id = match data {
+        ClipData::Text(text) => history.add_text(&text),
+        ClipData::Image(dib) => {
+            let Some((bmp, width, height)) = thumbnail(&dib, 72) else {
+                return;
+            };
+            let preview = format!("data:image/bmp;base64,{}", STANDARD.encode(bmp));
+            history.add_image(dib, preview, width, height)
+        }
+    };
+    drop(history);
+    if let Some(id) = id {
+        if let Some(signal) = SIGNAL.get() {
+            let _ = signal.send(id);
+        }
+    }
+}
+
+/// Tulis item kembali ke clipboard (legacy `clipboard_copy` bagian write).
+/// `SELF_COPY` dipasang agar perubahan ini tidak masuk riwayat dua kali.
+pub fn write(data: &ClipData) -> bool {
+    unsafe {
+        let (format, bytes): (u32, Vec<u8>) = match data {
+            ClipData::Text(text) => (
+                CF_UNICODETEXT.0 as u32,
+                text.encode_utf16()
+                    .chain([0])
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect(),
+            ),
+            ClipData::Image(dib) => (CF_DIB.0 as u32, dib.clone()),
+        };
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            return false;
+        };
+        let p = GlobalLock(mem) as *mut u8;
+        if p.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(mem);
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        SELF_COPY.store(true, Ordering::Relaxed);
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(format, Some(HANDLE(mem.0))).is_ok();
+        let _ = CloseClipboard();
+        if !ok {
+            SELF_COPY.store(false, Ordering::Relaxed);
+        }
+        ok
+    }
 }
 
 #[cfg(test)]

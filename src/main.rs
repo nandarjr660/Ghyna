@@ -13,12 +13,13 @@ mod render;
 
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anim::SizeTween;
 use chrono::{Datelike, Duration as ChronoDuration, Local, Timelike};
 use geometry::NotchSize;
-use ghyna_rust::clipboard::ClipboardHistory;
+use ghyna_rust::clipboard::{self, ClipboardHistory};
 use ghyna_rust::media::{self, MediaCommand, NowPlaying};
 use ghyna_rust::notifications::{self, NotifEntry};
 use ghyna_rust::paths::data_dir;
@@ -149,7 +150,10 @@ struct App {
     water_log: Vec<Drink>,
     pomodoro: Pomodoro,
     shelf: Vec<ShelfItem>,
-    clips: ClipboardHistory,
+    clips: Arc<Mutex<ClipboardHistory>>,
+    clip_rx: Option<Receiver<u32>>,
+    /// Item yang baru saja disalin balik ("Tersalin" selama 1200 ms, legacy).
+    copied_clip: Option<(u32, Instant)>,
     shelf_tab: u8,
 
     dirty: bool,
@@ -189,6 +193,7 @@ impl App {
         let mut pomodoro = Pomodoro::new();
         pomodoro.configure(settings.focus_minutes, settings.break_minutes);
         let shelf = shelf::load_from(&data_dir());
+        let (clips, clip_rx) = clipboard::spawn_worker();
 
         let mut app = Self {
             hwnd,
@@ -245,7 +250,9 @@ impl App {
             water_log,
             pomodoro,
             shelf,
-            clips: ClipboardHistory::new(),
+            clips,
+            clip_rx: Some(clip_rx),
+            copied_clip: None,
             shelf_tab: 0,
             dirty: true,
         };
@@ -574,22 +581,34 @@ impl App {
         let e = self.size.ear;
         let body_right = e + self.size.body_w;
 
-        if lx < e + 18.0 && self.page_index > 0 {
+        // Legacy `.arrow`: 28×28 boxes 10px off each edge, vertically centred
+        // (top:50% with -14px → y52..80) so they clear the header tabs.
+        if self.page_index > 0
+            && lx >= e + 10.0
+            && lx <= e + 38.0
+            && ly >= 52.0
+            && ly <= 80.0
+        {
             self.set_page(self.page_index - 1);
             return;
         }
-        if lx > body_right - 18.0 && self.page_index + 1 < self.page_count() {
+        if self.page_index + 1 < self.page_count()
+            && lx >= body_right - 38.0
+            && lx <= body_right - 10.0
+            && ly >= 52.0
+            && ly <= 80.0
+        {
             self.set_page(self.page_index + 1);
             return;
         }
 
-        let x0 = e + 18.0;
-        let x1 = body_right - 18.0;
         let now_ms = self.now_ms();
         match self.page_kind(self.page_index) {
             Some(PageKind::Todo) => {
-                if ly >= 34.0 && ly < 118.0 {
-                    let row = ((ly - 36.0) / 28.0).floor().max(0.0) as usize;
+                // Rows mirror the renderer: `.ul` starts at y44, 28px each,
+                // clipped at the page floor (y118), within the 42px page pad.
+                if lx >= e + 42.0 && lx <= body_right - 42.0 && ly >= 44.0 && ly < 118.0 {
+                    let row = ((ly - 44.0) / 28.0) as usize;
                     if let Some(task) = self.tasks.get(row).cloned() {
                         todo::toggle_task(&mut self.tasks, task.id, now_ms);
                         self.save_tasks();
@@ -598,41 +617,90 @@ impl App {
                 }
             }
             Some(PageKind::Water) => {
-                if lx >= x1 - 98.0 && lx <= x1 && ly >= 34.0 && ly <= 64.0 {
+                // Renderer pads Water by 42px. Legacy `.drink` (y6..34)
+                // records a glass; the whole `.reminder` button — label plus
+                // switch, y9..31 — toggles the reminder.
+                let rx1 = body_right - 42.0;
+                let (drink_x, rem_x) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.water_header(self.settings.glass_ml, rx1))
+                    .unwrap_or((rx1 - 106.0, rx1 - 170.0));
+                if ly >= 6.0 && ly <= 34.0 && lx >= drink_x && lx <= rx1 {
                     water::record_drink(&mut self.water_log, self.settings.glass_ml, now_ms);
                     self.save_water();
+                    self.dirty = true;
+                } else if ly >= 9.0 && ly <= 31.0 && lx >= rem_x && lx < drink_x - 4.0 {
+                    self.settings.water_enabled = !self.settings.water_enabled;
+                    let _ = settings::save(&self.settings);
                     self.dirty = true;
                 }
             }
             Some(PageKind::Pomodoro) => {
-                if lx >= x1 - 62.0 && lx <= x1 && ly >= 48.0 && ly <= 72.0 {
+                // Renderer pads Pomodoro by 42px; the legacy grid puts the
+                // mode labels on y46.5..60.5 and the two58px actions at
+                // x0+164 (timer 130 + 34) on y70.25..98.25.
+                let rx0 = e + 42.0;
+                let rx1 = body_right - 42.0;
+                let act_x = rx0 + 164.0;
+                if ly >= 70.0 && ly <= 98.5 && lx >= act_x && lx < act_x + 58.0 {
                     if self.pomodoro.running {
                         self.pomodoro.pause(now_ms);
                     } else {
                         self.pomodoro.start(now_ms);
                     }
                     self.dirty = true;
-                } else if lx >= x1 - 62.0 && lx <= x1 && ly >= 74.0 && ly <= 96.0 {
+                } else if ly >= 70.0 && ly <= 98.5
+                    && lx >= act_x + 66.0
+                    && lx < act_x + 124.0
+                {
                     self.pomodoro.reset();
                     self.dirty = true;
-                } else if ly >= 30.0 && ly <= 52.0 {
-                    let phase = if lx < x0 + 80.0 {
+                } else if ly >= 46.0 && ly <= 61.0 {
+                    let phase = if lx >= rx0 && lx <= rx0 + 80.0 {
                         Phase::Focus
-                    } else {
+                    } else if lx >= rx1 - 80.0 && lx <= rx1 {
                         Phase::Break
+                    } else {
+                        return;
                     };
                     self.pomodoro.select(phase);
                     self.dirty = true;
                 }
             }
             Some(PageKind::Shelf) => {
-                if ly >= 31.0 && ly <= 49.0 {
-                    if lx >= x0 && lx < x0 + 82.0 {
+                // The renderer pads the Shelf page by 40px on each side.
+                let px0 = e + 40.0;
+                let px1 = body_right - 40.0;
+                if ly >= 9.0 && ly <= 44.0 && lx >= px1 - 45.0 {
+                    // Legacy `.tabs`: flush right, 19px buttons with a 5px gap
+                    // (tab0 px1-43..px1-24, tab1 px1-19..px1).
+                    if lx < px1 - 24.0 {
                         self.shelf_tab = 0;
-                    } else if lx >= x0 + 82.0 && lx < x0 + 152.0 {
+                    } else if lx >= px1 - 19.0 {
                         self.shelf_tab = 1;
                     }
                     self.dirty = true;
+                } else if self.shelf_tab == 1
+                    && lx >= px0
+                    && lx <= px1
+                    && ly >= 53.0
+                    && ly < 117.0
+                {
+                    // Legacy `.clip-list`: rows of 27px with 5px gaps (pitch
+                    // 32) off y53; a click writes the item back (copyClip).
+                    let row = ((ly - 53.0) / 32.0) as usize;
+                    if ly < 53.0 + row as f32 * 32.0 + 27.0 {
+                        let id = self.clips.lock().unwrap().id_at(row);
+                        if let Some(id) = id {
+                            let data = self.clips.lock().unwrap().copy(id);
+                            if let Some(data) = data {
+                                if clipboard::write(&data) {
+                                    self.copied_clip = Some((id, Instant::now()));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Some(PageKind::Notif) => {
@@ -648,7 +716,8 @@ impl App {
                     if y + h > 118.0 {
                         break;
                     }
-                    if lx >= x0 && lx <= x1 && ly >= y && ly < y + h {
+                    // The renderer pads the Notif page by 40px on each side.
+                    if lx >= e + 40.0 && lx <= body_right - 40.0 && ly >= y && ly < y + h {
                         notifications::open_app(&entry.aumid, entry.id);
                         break;
                     }
@@ -824,6 +893,24 @@ impl App {
             // open tab has to be re-found by name rather than by position.
             self.keep_page(page);
             self.dirty = true;
+        }
+
+        // Item clipboard baru dari thread listener → render ulang.
+        if let Some(rx) = self.clip_rx.as_ref() {
+            let mut added = false;
+            while rx.try_recv().is_ok() {
+                added = true;
+            }
+            if added {
+                self.dirty = true;
+            }
+        }
+        // Legacy: label "Tersalin" hilang lagi setelah 1200 ms.
+        if let Some((_, at)) = self.copied_clip {
+            if now.saturating_duration_since(at) >= Duration::from_millis(1200) {
+                self.copied_clip = None;
+                self.dirty = true;
+            }
         }
 
         // Weather every 30 minutes (chosen city, else Windows location).
@@ -1053,14 +1140,27 @@ impl App {
                     dir: item.dir,
                 })
                 .collect();
+            let copied_id = self.copied_clip.map(|(id, _)| id);
             let clips = self
                 .clips
+                .lock()
+                .unwrap()
                 .entries()
                 .into_iter()
                 .take(3)
                 .map(|entry| ClipRow {
-                    preview: entry.preview,
+                    text: if entry.kind == "image" {
+                        // Legacy: `Gambar · {width} × {height}`.
+                        match (entry.width, entry.height) {
+                            (Some(w), Some(h)) => format!("Gambar · {w} × {h}"),
+                            _ => "Gambar".to_string(),
+                        }
+                    } else {
+                        // Legacy collapses newlines onto one nowrap line.
+                        entry.preview.replace('\r', " ").replace('\n', " ")
+                    },
                     image: entry.kind == "image",
+                    copied: copied_id == Some(entry.id),
                 })
                 .collect();
             let ttl = notifications::NOTIF_TTL_MS as f32;
