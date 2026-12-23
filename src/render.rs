@@ -125,7 +125,16 @@ fn c_brass() -> D2D1_COLOR_F {
     rgba(0xE6, 0xB4, 0x6A, 0.38)
 }
 fn c_accent() -> D2D1_COLOR_F {
-    rgba(0xE0, 0x7A, 0x52, 1.0)
+    rgba(0x8f, 0xe6, 0xb4, 1.0)
+}
+fn c_accent_ink() -> D2D1_COLOR_F {
+    rgba(0x04, 0x13, 0x0a, 1.0)
+}
+fn c_text() -> D2D1_COLOR_F {
+    rgba(0xef, 0xfa, 0xf3, 1.0)
+}
+fn c_muted_strong() -> D2D1_COLOR_F {
+    rgba(0xe2, 0xf4, 0xea, 0.68)
 }
 fn c_honey() -> D2D1_COLOR_F {
     rgba(0xE9, 0xB4, 0x5F, 1.0)
@@ -396,9 +405,39 @@ pub struct ClockScene {
     pub weather: Option<Weather>,
 }
 
+#[derive(Clone, Default)]
+pub struct PlayerScene {
+    pub title: String,
+    pub artist: String,
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+    pub art: Option<String>,
+    pub lyric: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct IslandScene {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+}
+
+#[derive(Clone, Default)]
+pub struct PeekScene {
+    pub app: String,
+    pub title: String,
+    pub body: String,
+}
+
 pub enum Scene {
     Rest(RestScene),
     Clock(ClockScene),
+    Player(PlayerScene),
+    Island(IslandScene),
+    Peek(PeekScene),
     Page(PageScene),
 }
 
@@ -1302,7 +1341,7 @@ impl Renderer {
                 let (charging, pct) = match scene {
                     Scene::Rest(rest) => (rest.charging, rest.pct),
                     Scene::Clock(clock) => (clock.charging, clock.pct),
-                    Scene::Page(_) => (false, None),
+                    Scene::Player(_) | Scene::Island(_) | Scene::Peek(_) | Scene::Page(_) => (false, None),
                 };
                 let top = notch_tint(charging, pct);
                 let stops = [
@@ -1353,6 +1392,9 @@ impl Renderer {
                 match scene {
                     Scene::Rest(rest) => self.draw_rest(&ctx, &brush, rest)?,
                     Scene::Clock(clock) => self.draw_clock(&ctx, &brush, clock)?,
+                    Scene::Player(player) => self.draw_player(&ctx, &brush, player)?,
+                    Scene::Island(island) => self.draw_island(&ctx, &brush, island)?,
+                    Scene::Peek(peek) => self.draw_peek(&ctx, &brush, peek)?,
                     Scene::Page(page) => self.draw_page(&ctx, &brush, page)?,
                 }
                 Ok(())
@@ -2647,6 +2689,83 @@ impl Renderer {
             2.0 * s,
             None::<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
         );
+        Ok(())
+    }
+
+    unsafe fn draw_player(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        player: &PlayerScene,
+    ) -> Result<()> {
+        let accent = c_accent();
+        set_color(brush, &accent);
+
+        // Legacy 400x132 player: 44x44 cover, title/artis, progress and controls.
+        let cover = rect(48.0, 20.0, 92.0, 64.0);
+        ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cover, radiusX: 8.0, radiusY: 8.0 }, brush, 1.0, None);
+
+        set_color(brush, &c_text());
+        draw_text(ctx, brush, &player.title, &self.fmt_title, rect(102.0, 20.0, 350.0, 42.0));
+        set_color(brush, &c_muted_strong());
+        draw_text(ctx, brush, &player.artist, &self.fmt_detail, rect(102.0, 40.0, 350.0, 58.0));
+
+        let pos = media::format_time(player.position);
+        let dur = media::format_time(player.duration);
+        set_color(brush, &c_muted_strong());
+        draw_text(ctx, brush, &format!("{pos} / {dur}"), &self.fmt_micro, rect(102.0, 66.0, 180.0, 80.0));
+
+        set_color(brush, &accent);
+        let progress = if player.duration > 0.0 { (player.position / player.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        ctx.FillRectangle(&rect(102.0, 84.0, 102.0 + 248.0 * progress, 86.0), brush);
+        set_color(brush, &c_muted());
+        ctx.FillRectangle(&rect(102.0 + 248.0 * progress, 84.0, 350.0, 86.0), brush);
+
+        set_color(brush, &c_text());
+        draw_text(ctx, brush, "‹", &self.fmt_title, rect(178.0, 94.0, 198.0, 116.0));
+        draw_text(ctx, brush, if player.playing { "Ⅱ" } else { "▶" }, &self.fmt_title, rect(204.0, 94.0, 224.0, 116.0));
+        draw_text(ctx, brush, "›", &self.fmt_title, rect(230.0, 94.0, 250.0, 116.0));
+
+        if let Some(line) = player.lyric.as_ref() {
+            set_color(brush, &accent);
+            draw_text(ctx, brush, line, &self.fmt_detail, rect(48.0, 112.0, 352.0, 128.0));
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_island(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        island: &IslandScene,
+    ) -> Result<()> {
+        set_color(brush, &c_accent());
+        draw_text(ctx, brush, "♪", &self.fmt_title, rect(18.0, 5.0, 38.0, 25.0));
+        set_color(brush, &c_text());
+        draw_text(ctx, brush, &island.title, &self.fmt_detail, rect(42.0, 4.0, 184.0, 17.0));
+        set_color(brush, &c_muted_strong());
+        draw_text(ctx, brush, &island.artist, &self.fmt_micro, rect(42.0, 16.0, 184.0, 28.0));
+        Ok(())
+    }
+
+    unsafe fn draw_peek(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        peek: &PeekScene,
+    ) -> Result<()> {
+        set_color(brush, &c_accent());
+        let tile = rect(18.0, 17.0, 56.0, 55.0);
+        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tile, radiusX: 8.0, radiusY: 8.0 }, brush);
+        set_color(brush, &c_accent_ink());
+        draw_text(ctx, brush, "NOTIF", &self.fmt_micro, rect(23.0, 28.0, 51.0, 42.0));
+
+        set_color(brush, &c_muted_strong());
+        draw_text(ctx, brush, &peek.app.to_uppercase(), &self.fmt_micro, rect(68.0, 12.0, 360.0, 24.0));
+        set_color(brush, &c_text());
+        draw_text(ctx, brush, &peek.title, &self.fmt_title, rect(68.0, 24.0, 360.0, 44.0));
+        set_color(brush, &c_muted_strong());
+        draw_text(ctx, brush, &peek.body, &self.fmt_detail, rect(68.0, 43.0, 360.0, 65.0));
         Ok(())
     }
 

@@ -32,8 +32,9 @@ use ghyna_rust::todo::{self, Task};
 use ghyna_rust::water::{self, Drink};
 use ghyna_rust::weather::{self, Weather};
 use render::{
-    log_line, ClipRow, ClockScene, DayCell, NotifRow, PageKind, PageScene, PomoCard, Renderer,
-    RestKind, RestScene, Scene, ShelfCard, TodoRow, WaterCard,
+    log_line, ClipRow, ClockScene, DayCell, IslandScene, NotifRow, PageKind, PageScene,
+    PeekScene, PlayerScene, PomoCard, Renderer, RestKind, RestScene, Scene, ShelfCard,
+    TodoRow, WaterCard,
 };
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -141,6 +142,10 @@ struct App {
     media: Option<NowPlaying>,
     media_rx: Option<Receiver<Option<NowPlaying>>>,
     media_tx: Option<Sender<MediaCommand>>,
+    lyrics: Option<ghyna_rust::lyrics::Lyrics>,
+    lyrics_rx: Option<Receiver<Option<ghyna_rust::lyrics::Lyrics>>>,
+    lyrics_key: String,
+    peek_entry: Option<(NotifEntry, Instant)>,
     notif_rx: Option<Receiver<NotifEntry>>,
     notifs: Vec<NotifEntry>,
 
@@ -242,6 +247,10 @@ impl App {
             media: None,
             media_rx: None,
             media_tx: None,
+            lyrics: None,
+            lyrics_rx: None,
+            lyrics_key: String::new(),
+            peek_entry: None,
             notif_rx: Some(notifications::spawn_worker()),
             notifs: Vec::new(),
             page_index: 0,
@@ -456,6 +465,10 @@ impl App {
     fn resize_to_state(&mut self, animate: bool) {
         let target = if self.panel_open {
             geometry::PANEL
+        } else if self.peek_entry.is_some() {
+            geometry::NOTIFY
+        } else if self.media.as_ref().is_some_and(|m| m.playing) {
+            geometry::ISLAND
         } else if self.charging {
             geometry::CHARGING
         } else {
@@ -571,8 +584,14 @@ impl App {
         let now = Instant::now();
         self.last_activity = now;
         if !self.panel_open {
-            self.set_panel(true, false);
-            self.dirty = true;
+            if let Some((entry, _)) = self.peek_entry.as_ref() {
+                notifications::open_app(&entry.aumid, entry.id);
+                self.peek_entry = None;
+                self.dirty = true;
+                self.resize_to_state(true);
+            } else {
+                self.set_panel(true, false);
+            }
             return;
         }
 
@@ -580,6 +599,26 @@ impl App {
         let ly = self.cursor_logical.1;
         let e = self.size.ear;
         let body_right = e + self.size.body_w;
+
+        // Player controls on page Now (only if a GSMTC session is active).
+        if self.page_index == 0 {
+            if let Some(tx) = self.media_tx.as_ref() {
+                if ly >= 94.0 && ly <= 116.0 {
+                    if lx >= 178.0 && lx <= 198.0 {
+                        let _ = tx.send(MediaCommand::Previous);
+                        return;
+                    }
+                    if lx >= 204.0 && lx <= 224.0 {
+                        let _ = tx.send(MediaCommand::Toggle);
+                        return;
+                    }
+                    if lx >= 230.0 && lx <= 250.0 {
+                        let _ = tx.send(MediaCommand::Next);
+                        return;
+                    }
+                }
+            }
+        }
 
         // Legacy `.arrow`: 28×28 boxes 10px off each edge, vertically centred
         // (top:50% with -14px → y52..80) so they clear the header tabs.
@@ -834,10 +873,47 @@ impl App {
                     ));
                     self.media = result;
                     self.dirty = true;
+
+                    if let Some(media) = self.media.as_ref() {
+                        let key = format!("{}|{}|{}", media.artist, media.title, media.duration.round() as i64);
+                        if key != self.lyrics_key {
+                            self.lyrics_key = key;
+                            self.lyrics = None;
+                            let title = media.title.clone();
+                            let artist = media.artist.clone();
+                            let album = media.album.clone();
+                            let duration = media.duration;
+                            let (tx, rx) = mpsc::channel();
+                            self.lyrics_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let result = ghyna_rust::lyrics::find_lyrics(&title, &artist, &album, duration);
+                                let _ = tx.send(result);
+                            });
+                        }
+                    } else {
+                        self.lyrics_key.clear();
+                        self.lyrics = None;
+                        self.lyrics_rx = None;
+                    }
+                    self.resize_to_state(true);
                 }
             }
             if disconnected {
                 self.media_rx = None;
+            }
+        }
+
+        if let Some(rx) = self.lyrics_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.lyrics_rx = None;
+                    self.lyrics = result;
+                    self.dirty = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.lyrics_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -877,6 +953,10 @@ impl App {
                     entry.photo.is_some(),
                     entry.icon.is_some()
                 ));
+                if !self.panel_open {
+                    self.peek_entry = Some((entry.clone(), Instant::now()));
+                    self.resize_to_state(true);
+                }
                 self.notifs.insert(0, entry);
                 changed = true;
             }
@@ -893,6 +973,14 @@ impl App {
             // open tab has to be re-found by name rather than by position.
             self.keep_page(page);
             self.dirty = true;
+        }
+
+        if let Some((_, at)) = self.peek_entry.as_ref() {
+            if now.saturating_duration_since(*at) >= Duration::from_millis(peek::peek_ttl_ms("notification", 0)) {
+                self.peek_entry = None;
+                self.dirty = true;
+                self.resize_to_state(true);
+            }
         }
 
         // Item clipboard baru dari thread listener → render ulang.
@@ -1083,8 +1171,54 @@ impl App {
     }
 
     fn build_scene(&self, now: Instant) -> Scene {
+        if let Some((entry, _)) = self.peek_entry.as_ref() {
+            if !self.panel_open {
+                return Scene::Peek(PeekScene {
+                    app: entry.app.clone(),
+                    title: entry.title.clone(),
+                    body: entry.body.clone(),
+                });
+            }
+        }
+
+        if !self.panel_open {
+            if let Some(media) = self.media.as_ref() {
+                if media.playing {
+                    return Scene::Island(IslandScene {
+                        title: media.title.clone(),
+                        artist: media.artist.clone(),
+                        playing: media.playing,
+                        position: media::position_at(media, self.now_ms()),
+                        duration: media.duration,
+                    });
+                }
+            }
+        }
+
         if self.panel_open {
             if self.page_index == 0 {
+                if let Some(media) = self.media.as_ref() {
+                    let position = media::position_at(media, self.now_ms());
+                    let lyric = if let Some(lyrics) = self.lyrics.as_ref() {
+                        if let Some(lines) = lyrics.synced.as_ref() {
+                            ghyna_rust::lyrics::current_line(lines, position)
+                                .and_then(|index| lines.get(index).map(|line| line.text.clone()))
+                        } else {
+                            lyrics.plain.clone()
+                        }
+                    } else {
+                        Some("Mencari lirik…".to_string())
+                    };
+                    return Scene::Player(PlayerScene {
+                        title: media.title.clone(),
+                        artist: media.artist.clone(),
+                        position,
+                        duration: media.duration,
+                        playing: media.playing,
+                        art: media.art.clone(),
+                        lyric,
+                    });
+                }
                 let agenda = if self.tasks.is_empty() {
                     String::from("Tidak ada tugas atau agenda hari ini")
                 } else {
