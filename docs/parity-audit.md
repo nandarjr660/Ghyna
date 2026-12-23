@@ -17,9 +17,9 @@ Dokumen ini adalah baseline verifikasi migrasi penuh. Status hanya boleh berubah
 | Mata/idle/charging | Sebagian blink/gaze/sleep | Native | Sebagian |
 | Halaman Clock/Todo/Water/Pomodoro/Shelf/Notif | Sebagian model dan data | Native | Sebagian |
 | Clipboard | Listener + history + write | Tab Shelf + klik baris | Verifikasi awal |
-| GSMTC media | Worker, posisi, kontrol, cover | Belum Player/Island full | Belum |
-| LRCLIB lirik | Parser/fetch/cache | Belum split lirik/mini-lirik | Belum |
-| Notifikasi Windows | Listener/polling/payload | Halaman Notif; peek live belum | Sebagian |
+| GSMTC media | Worker, posisi, kontrol, cover | Player/Island native awal + kontrol | Sebagian |
+| LRCLIB lirik | Parser/fetch/cache/thread native | Baris lirik aktif pada Player; split/mini-lirik belum | Sebagian |
+| Notifikasi Windows | Listener/polling/payload | Halaman Notif + Peek live native awal | Sebagian |
 | Audio/volume/mic/output | Belum native full | Belum Island/Peek | Belum |
 | Kalender ICS/meeting | Parser/model | Belum view lengkap/peek | Belum |
 | Pomodoro detail | State/chime/reminder | Klik dasar/halaman dasar | Sebagian |
