@@ -2710,8 +2710,19 @@ impl Renderer {
         set_color(brush, &c_muted_strong());
         draw_text(ctx, brush, &player.artist, &self.fmt_detail, rect(102.0, 40.0, 350.0, 58.0));
 
-        let pos = media::format_time(player.position);
-        let dur = media::format_time(player.duration);
+        let format_seconds = |seconds: f64| -> String {
+            let total = seconds.max(0.0).floor() as u64;
+            let h = total / 3600;
+            let m = (total % 3600) / 60;
+            let s = total % 60;
+            if h > 0 {
+                format!("{h}:{m:02}:{s:02}")
+            } else {
+                format!("{m}:{s:02}")
+            }
+        };
+        let pos = format_seconds(player.position);
+        let dur = format_seconds(player.duration);
         set_color(brush, &c_muted_strong());
         draw_text(ctx, brush, &format!("{pos} / {dur}"), &self.fmt_micro, rect(102.0, 66.0, 180.0, 80.0));
 
